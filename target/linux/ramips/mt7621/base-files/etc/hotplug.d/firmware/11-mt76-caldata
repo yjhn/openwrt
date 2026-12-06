@@ -20,6 +20,22 @@ case "$FIRMWARE" in
 		[ "$ret" = 0 ] || { rm -f "$EEPROM"; caldata_die "failed to extract calibration data from misc_ro"; }
 		[ "$(wc -c < $EEPROM)" = "$((0xe00))" ] || { rm -f "$EEPROM"; caldata_die "short calibration data in misc_ro"; }
 		;;
+	tplink,hx220-v1)
+		EEPROM=/lib/firmware/$FIRMWARE
+		mkdir -p /tmp/rom_file
+		mount -t jffs2 -o ro "/dev/mtdblock$(find_mtd_index misc_ro)" /tmp/rom_file || \
+			caldata_die "failed to mount misc_ro"
+		mac=$(get_mac_binary /tmp/rom_file/0x0014F100 0)
+		[ -n "$mac" ] || { umount /tmp/rom_file; caldata_die "no MAC address in misc_ro"; }
+		caldata_dd /tmp/rom_file/0x00180000 $EEPROM 0xe00 0x0
+		ret=$?
+		umount /tmp/rom_file
+		[ "$ret" = 0 ] || { rm -f "$EEPROM"; caldata_die "failed to extract calibration data from misc_ro"; }
+		[ "$(wc -c < $EEPROM)" = "$((0xe00))" ] || { rm -f "$EEPROM"; caldata_die "short calibration data in misc_ro"; }
+		caldata_patch_data "${mac//:/}" 0x4 "" "$EEPROM"
+		mac=$(macaddr_add "$mac" 2)
+		caldata_patch_data "${mac//:/}" 0xa "" "$EEPROM"
+		;;
 	netis,n6)
 		EEPROM=/lib/firmware/$FIRMWARE
 		head -c $((0xe00)) /dev/mtd2 > $EEPROM
