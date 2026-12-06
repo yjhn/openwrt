@@ -51,6 +51,24 @@ platform_do_upgrade() {
 			fw_setenv boot_from firmware1 || exit 1
 		fi
 		;;
+	tplink,hx220-v1)
+		# If the environment is blank or corrupt, fw_setenv would save its
+		# built-in defaults, which this U-Boot cannot boot with. U-Boot
+		# picks firmware1 by itself in that case.
+		if [ "$(fw_printenv -n bootcmd 2>/dev/null)" = "mtkautoboot" ]; then
+			# make U-Boot boot firmware1 and skip the stock image checksum
+			local fw2_version="$(fw_printenv -n fw2_version 2>/dev/null)"
+			fw_setenv -s - <<-EOF || exit 1
+				fw_index 1
+				fw1_version $((${fw2_version:-0} + 1))
+				fw1_status 0
+				fw1_length
+				fw1_checksum
+			EOF
+		else
+			echo "Unexpected U-Boot environment, not changing it"
+		fi
+		;;
 	mikrotik,ltap-2hnd|\
 	mikrotik,routerboard-750gr3|\
 	mikrotik,routerboard-760igs|\
@@ -149,6 +167,7 @@ platform_do_upgrade() {
 	sim,simax1800u|\
 	tplink,ec330-g5u-v1|\
 	tplink,ex220-v1-nand|\
+	tplink,hx220-v1|\
 	wifire,s1500-nbn|\
 	xiaomi,mi-router-3g|\
 	xiaomi,mi-router-3-pro|\
