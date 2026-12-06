@@ -3230,6 +3230,20 @@ define Device/tplink_ex220-v2
 endef
 TARGET_DEVICES += tplink_ex220-v2
 
+define Device/tplink_hx220-v1
+  $(Device/nand)
+  DEVICE_VENDOR := TP-Link
+  DEVICE_MODEL := HX220
+  DEVICE_VARIANT := v1
+  DEVICE_DTS_CONFIG := config@1
+  DEVICE_PACKAGES := kmod-mt7915-firmware
+  KERNEL_LOADADDR := 0x82000000
+  KERNEL := kernel-bin | relocate-kernel $(loadaddr-y) | lzma | \
+	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
+  IMAGE_SIZE := 46080k
+endef
+TARGET_DEVICES += tplink_hx220-v1
+
 define Device/tplink_mr600-v2-eu
   $(Device/dsa-migration)
   $(Device/tplink-v2)

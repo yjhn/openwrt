@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * TP-Link HX220 v1
+ *
+ * Basically the same hardware as ex220-v1-nand, but a different enclosure.
+ *
+ * The bootloader has A/B image support: it picks firmware1 or
+ * firmware2 slot from variables in boot_env, so sysupgrade has to point
+ * them at firmware1.
+ */
+
+#include "mt7621.dtsi"
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+/ {
+	compatible = "tplink,hx220-v1", "mediatek,mt7621-soc";
+	model = "TP-Link HX220 v1";
+
+	aliases {
+		led-boot = &led_status_blue;
+		led-failsafe = &led_status_red;
+		led-running = &led_status_green;
+		led-upgrade = &led_status_blue;
+	};
+
+	chosen {
+		bootargs = "console=ttyS0,115200";
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio 7 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+		};
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio 8 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led_status_red: led-status-red {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio 4 GPIO_ACTIVE_HIGH>;
+		};
+
+		led_status_green: led-status-green {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio 3 GPIO_ACTIVE_HIGH>;
+		};
+
+		led_status_blue: led-status-blue {
+			color = <LED_COLOR_ID_BLUE>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio 16 GPIO_ACTIVE_HIGH>;
+		};
+	};
+};
+
+&nand {
+	status = "okay";
+
+	/*
+	 * Bootloader accesses the NAND through NMBM, whose
+	 * management tables live in the topmost blocks.
+	 */
+	mediatek,nmbm;
+	mediatek,bmt-remap-range = <0x000000 0x7800000>;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partition@0 {
+			label = "boot";
+			reg = <0x0 0x80000>;
+			read-only;
+		};
+
+		partition@80000 {
+			label = "boot_env";
+			reg = <0x80000 0x80000>;
+		};
+
+		/*
+		 * JFFS2 holding the MAC address and MT7915 calibration data
+		 * as files. Their offsets depend on fs compression and thus are
+		 * not fixed, so cannot be read over nvmem.
+		 */
+		partition@100000 {
+			label = "misc_ro";
+			reg = <0x100000 0x600000>;
+			read-only;
+		};
+
+		/* Stock fw default config */
+		partition@700000 {
+			label = "misc_rw";
+			reg = <0x700000 0x600000>;
+			read-only;
+		};
+
+		/*
+		 * The slot called "firmware1" by U-Boot and stock firmware.
+		 * The bootloader loads a raw FIT from its start. Only the
+		 * kernel lives here: rootfs and overlay are in "ubi".
+		 */
+		partition@d00000 {
+			label = "kernel";
+			reg = <0xd00000 0x1600000>;
+		};
+
+		/*
+		 * Stock firmware, used by the bootloader as fallback.
+		 * Populated on first vendor firmware upgrade.
+		 */
+		partition@2300000 {
+			label = "firmware2";
+			reg = <0x2300000 0x1600000>;
+			read-only;
+		};
+
+		partition@3900000 {
+			label = "bflag";
+			reg = <0x3900000 0x600000>;
+			read-only;
+		};
+
+		partition@3f00000 {
+			label = "misc_rw_bak";
+			reg = <0x3f00000 0x600000>;
+			read-only;
+		};
+
+		partition@4500000 {
+			label = "misc_isp";
+			reg = <0x4500000 0x600000>;
+			read-only;
+		};
+
+		partition@4b00000 {
+			label = "ubi";
+			reg = <0x4b00000 0x2d00000>;
+		};
+	};
+};
+
+&pcie {
+	status = "okay";
+};
+
+&pcie1 {
+	wifi@0,0 {
+		compatible = "mediatek,mt76";
+		reg = <0x0000 0 0 0 0>;
+		mediatek,disable-radar-background;
+
+		/* not wired */
+		led {
+			status = "disabled";
+		};
+	};
+};
+
+/*
+ * WAN uses the second MAC directly on switch PHY 4, as the stock
+ * firmware does (eth1), so that routed traffic does not share the
+ * single gmac0 link to the switch with LAN.
+ */
+&gmac1 {
+	status = "okay";
+	label = "wan";
+	phy-handle = <&ethphy4>;
+};
+
+&ethphy4 {
+	/delete-property/ interrupts;
+};
+
+&switch0 {
+	ports {
+		port@0 {
+			status = "okay";
+			label = "lan2";
+		};
+
+		/* not wired */
+		port@1 {
+			status = "disabled";
+		};
+
+		/* not wired */
+		port@2 {
+			status = "disabled";
+		};
+
+		port@3 {
+			status = "okay";
+			label = "lan1";
+		};
+
+		/* WAN: see gmac1 */
+	};
+};
+
+&state_default {
+	gpio {
+		groups = "i2c", "uart3", "jtag";
+		function = "gpio";
+	};
+};

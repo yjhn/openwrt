@@ -119,6 +119,7 @@ ramips_setup_interfaces()
 	mts,wg430223|\
 	oraybox,x3a|\
 	renkforce,ws-wn530hp3-a|\
+	tplink,hx220-v1|\
 	xiaomi,mi-router-3g|\
 	xiaomi,mi-router-3g-v2|\
 	xiaomi,mi-router-4|\
@@ -297,6 +298,18 @@ ramips_setup_macs()
 		label_mac=$(mtd_get_mac_uci_config_ubi "tddp")
 		lan_mac=$label_mac
 		wan_mac=$(macaddr_add "$label_mac" 1)
+		;;
+	tplink,hx220-v1)
+		mkdir -p /tmp/misc_ro_mac
+		if mount -t jffs2 -o ro "/dev/mtdblock$(find_mtd_index misc_ro)" /tmp/misc_ro_mac; then
+			label_mac=$(get_mac_binary /tmp/misc_ro_mac/0x0014F100 0)
+			umount /tmp/misc_ro_mac
+		fi
+		rmdir /tmp/misc_ro_mac
+		[ -n "$label_mac" ] && {
+			lan_mac=$label_mac
+			wan_mac=$(macaddr_add "$label_mac" 1)
+		}
 		;;
 	tplink,mr600-v2-eu)
 		wwan_mac=$(macaddr_add $(cat /sys/class/net/eth0/address) 1)
