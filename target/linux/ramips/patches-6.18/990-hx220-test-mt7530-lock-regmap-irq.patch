@@ -1,0 +1,82 @@
+From: HX220 bisection test <test@localhost>
+Subject: [TEST] net: dsa: mt7530: take the MDIO bus lock for regmap-irq
+
+The switch regmap is set up with locking disabled: every user takes the
+MDIO bus lock around its accesses. regmap-irq (since 254f6b272e3b, "dsa:
+mt7530: Utilize REGMAP_IRQ for interrupt handling") reads and acks
+SYS_INT_STS and syncs SYS_INT_EN from its IRQ thread without it, so its
+paged MDIO accesses can interleave with others (e.g. the VTCR poll):
+"read VTCR invalid", "poll timeout", then "irq 20: nobody cared".
+
+Give regmap-irq its own regmap on the same bus, which takes the bus lock
+around each access, like the MT7531 PCS regmaps.
+
+Local test patch, not for submission.
+---
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -2270,8 +2270,8 @@
+ 		mt7530_set(priv, MT7530_TOP_SIG_CTRL, TOP_SIG_CTRL_NORMAL);
+ 
+ 	ret = devm_regmap_add_irq_chip_fwnode(dev, dev_fwnode(dev),
+-					      priv->regmap, irq,
+-					      IRQF_ONESHOT,
++					      priv->irq_regmap ?: priv->regmap,
++					      irq, IRQF_ONESHOT,
+ 					      0, &mt7530_regmap_irq_chip,
+ 					      &irq_data);
+ 	if (ret)
+--- a/drivers/net/dsa/mt7530.h
++++ b/drivers/net/dsa/mt7530.h
+@@ -881,6 +881,7 @@
+ 	struct dsa_switch	*ds;
+ 	struct mii_bus		*bus;
+ 	struct regmap		*regmap;
++	struct regmap		*irq_regmap;
+ 	struct reset_control	*rstc;
+ 	struct regulator	*core_pwr;
+ 	struct regulator	*io_pwr;
+--- a/drivers/net/dsa/mt7530-mdio.c
++++ b/drivers/net/dsa/mt7530-mdio.c
+@@ -144,9 +144,18 @@
+ 	.disable_locking = true,
+ };
+ 
++static const struct regmap_config irq_regmap_config = {
++	.name = "irq",
++	.reg_bits = 16,
++	.val_bits = 32,
++	.reg_stride = 4,
++	.max_register = MT7530_CREV,
++};
++
+ static int
+ mt7530_probe(struct mdio_device *mdiodev)
+ {
++	struct regmap_config *irq_config;
+ 	struct mt7530_priv *priv;
+ 	struct device_node *dn;
+ 	int ret;
+@@ -205,6 +214,22 @@
+ 	if (IS_ERR(priv->regmap))
+ 		return PTR_ERR(priv->regmap);
+ 
++	/* regmap-irq accesses the switch from its own thread without taking
++	 * the MDIO bus lock, racing with the paged register accesses of
++	 * every other user. Give it a regmap that takes the lock itself.
++	 */
++	irq_config = devm_kmemdup(priv->dev, &irq_regmap_config,
++				  sizeof(*irq_config), GFP_KERNEL);
++	if (!irq_config)
++		return -ENOMEM;
++	irq_config->lock = mt7530_mdio_regmap_lock;
++	irq_config->unlock = mt7530_mdio_regmap_unlock;
++	irq_config->lock_arg = &priv->bus->mdio_lock;
++	priv->irq_regmap = devm_regmap_init(priv->dev, &mt7530_regmap_bus,
++					    priv, irq_config);
++	if (IS_ERR(priv->irq_regmap))
++		return PTR_ERR(priv->irq_regmap);
++
+ 	if (priv->id == ID_MT7531)
+ 		priv->create_sgmii = mt7531_create_sgmii;
+ 
