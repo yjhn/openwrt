@@ -143,11 +143,18 @@ mtk_bmt_read(struct mtd_info *mtd, loff_t from,
 				retry_count++ < 10)
 				continue;
 
-			goto out;
-		}
-
-		if (mtd->bitflip_threshold && cur_ret >= mtd->bitflip_threshold)
+			/*
+			 * On an ECC error the data has still been transferred.
+			 * Count it and read on, as callers like UBI treat a
+			 * short read as a fatal error.
+			 */
+			if (!mtd_is_eccerr(cur_ret) || !cur_ops.retlen ||
+			    cur_ops.retlen != cur_ops.len)
+				goto out;
+		} else if (mtd->bitflip_threshold &&
+			   cur_ret >= mtd->bitflip_threshold) {
 			mtk_bmt_remap_block(block, cur_block, mtd->erasesize);
+		}
 
 		ops->retlen += cur_ops.retlen;
 		ops->oobretlen += cur_ops.oobretlen;
