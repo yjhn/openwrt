@@ -1,0 +1,884 @@
+From: Andrius Pukšta <andrius.puksta@gmail.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: add HTB offload for MT7621
+
+The QDMA engine has a two-level TX scheduler, which the driver only uses
+to limit switch port queues to the link speed. Make it available through
+HTB offload, for one netdev that is not a DSA conduit:
+
+ - the ceil of the top-level class limits scheduler 1
+ - up to 8 leaf classes get one of the TX queues 8-15 each, with rate as
+   the guaranteed and ceil as the maximum rate
+ - if the prio of the classes differs, the scheduler is switched to strict
+   priority. It prefers higher queues, so assign them in that order
+
+Classes are selected by skb->priority, both for packets sent by the CPU
+and for flows offloaded to the PPE. Those get it from
+FLOW_ACTION_PRIORITY.
+
+The hardware takes rates as a 7 bit mantissa and a decimal exponent. The
+closest one is used.
+
+All queues share one pool of buffers. A class that gets more traffic than
+it may send fills it up, so reserve buffers for each class, and more of
+them for the queues of the switch ports: limiting the upload must not slow
+down the download.
+
+Packets can wait a long time in the queue of a slow class. Extend the
+timeout of the TX watchdog to match, as it can reset the whole ethernet
+engine.
+
+Signed-off-by: Andrius Pukšta <andrius.puksta@gmail.com>
+---
+--- a/drivers/net/ethernet/mediatek/Makefile
++++ b/drivers/net/ethernet/mediatek/Makefile
+@@ -4,7 +4,7 @@
+ #
+ 
+ obj-$(CONFIG_NET_MEDIATEK_SOC) += mtk_eth.o
+-mtk_eth-y := mtk_eth_soc.o mtk_eth_path.o mtk_ppe.o mtk_ppe_debugfs.o mtk_ppe_offload.o
++mtk_eth-y := mtk_eth_soc.o mtk_eth_path.o mtk_ppe.o mtk_ppe_debugfs.o mtk_ppe_offload.o mtk_htb.o
+ mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed.o mtk_wed_mcu.o mtk_wed_wo.o
+ ifdef CONFIG_DEBUG_FS
+ mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed_debugfs.o
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1710,6 +1710,7 @@ static int mtk_tx_map(struct sk_buff *sk
+ 	struct mtk_tx_dma *itxd;
+ 	struct sk_buff *cur_skb, *next_skb;
+ 	int queue = skb_get_queue_mapping(skb);
++	int qid = mtk_htb_hw_queue(eth, dev, queue);
+ 	int i, frag_size = skb_headlen(skb);
+ 	bool gso_v4, gso_fraglist;
+ 	int offset = 0;
+@@ -1728,7 +1729,7 @@ static int mtk_tx_map(struct sk_buff *sk
+ next:
+ 	txd_info = (struct mtk_tx_dma_desc_info){
+ 		.gso = gso,
+-		.qid = queue,
++		.qid = qid,
+ 		.csum = cur_skb->ip_summed == CHECKSUM_PARTIAL || gso,
+ 		.vlan = skb_vlan_tag_present(skb),
+ 		.vlan_tci = skb_vlan_tag_get(skb),
+@@ -1807,7 +1808,7 @@ next_frag:
+ 
+ 		frag_size = skb_frag_size(frag);
+ 		memset(&txd_info, 0, sizeof(struct mtk_tx_dma_desc_info));
+-		txd_info.qid = queue;
++		txd_info.qid = qid;
+ 		offset = 0;
+ 		while (frag_size) {
+ 			txd_info.size = min_t(unsigned int, frag_size,
+@@ -2982,6 +2983,8 @@ static int mtk_tx_alloc(struct mtk_eth *
+ 		mtk_w32(eth, val, soc->reg_map->qdma.tx_sch_rate);
+ 		if (mtk_is_netsys_v2_or_greater(eth))
+ 			mtk_w32(eth, val, soc->reg_map->qdma.tx_sch_rate + 4);
++		if (eth->htb.dev)
++			mtk_htb_apply(eth);
+ 	} else {
+ 		mtk_w32(eth, ring->phys_pdma, MT7628_TX_BASE_PTR0);
+ 		mtk_w32(eth, ring_size, MT7628_TX_MAX_CNT0);
+@@ -3851,6 +3854,11 @@ found:
+ 
+ 	mtk_update_dsa_queue_map(eth);
+ 
++	/* in case the conduit was opened before the switch was attached */
++	ldev = eth->netdev[mac->id];
++	if (ldev->real_num_tx_queues < ldev->num_tx_queues)
++		netif_set_real_num_tx_queues(ldev, ldev->num_tx_queues);
++
+ 	if (__ethtool_get_link_ksettings(dev, &s))
+ 		return NOTIFY_DONE;
+ 
+@@ -3949,6 +3957,12 @@ static int mtk_open(struct net_device *d
+ 		refcount_inc(&eth->dma_refcnt);
+ 	}
+ 
++	/* Without DSA only the queue of the MAC is used. Do not expose the others,
++	 * HTB offload needs them to be free.
++	 */
++	if (eth->soc->has_htb && !netdev_uses_dsa(dev) && eth->htb.dev != dev)
++		netif_set_real_num_tx_queues(dev, MTK_MAX_DEVS);
++
+ 	phylink_start(mac->phylink);
+ 	netif_tx_start_all_queues(dev);
+ 
+@@ -5115,7 +5129,9 @@ static u16 mtk_select_queue(struct net_d
+ 			queue = mac->dsa_queue_base +
+ 				mac->dsa_port_rank[dp_idx];
+ 	} else {
+-		queue = mac->id;
++		int htb_queue = mtk_htb_get_queue(mac->hw, dev, skb->priority);
++
++		queue = htb_queue >= 0 ? htb_queue : mac->id;
+ 	}
+ 
+ 	if (queue >= dev->num_tx_queues)
+@@ -5417,7 +5433,7 @@ no_pcs:
+ 			  mac->phylink_config.supported_interfaces);
+ 
+ 	SET_NETDEV_DEV(eth->netdev[id], eth->dev);
+-	eth->netdev[id]->watchdog_timeo = 5 * HZ;
++	eth->netdev[id]->watchdog_timeo = MTK_WATCHDOG_TIMEO;
+ 	eth->netdev[id]->netdev_ops = &mtk_netdev_ops;
+ 	eth->netdev[id]->base_addr = (unsigned long)eth->base;
+ 
+@@ -5954,6 +5970,7 @@ static const struct mtk_soc_data mt7621_
+ 	.offload_version = 1,
+ 	.ppe_num = 1,
+ 	.hash_offset = 2,
++	.has_htb = true,
+ 	.num_tx_queues = 16,
+ 	.foe_entry_size = MTK_FOE_ENTRY_V1_SIZE,
+ 	.tx = {
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -256,6 +256,7 @@
+ /* QDMA TX Queue Configuration Registers */
+ #define MTK_QTX_OFFSET		0x10
+ #define QDMA_RES_THRES		4
++#define MTK_WATCHDOG_TIMEO	(5 * HZ)
+ 
+ /* QDMA Tx Queue Scheduler Configuration Registers */
+ #define MTK_QTX_SCH_TX_SEL		BIT(31)
+@@ -273,6 +274,9 @@
+ 
+ /* QDMA TX Scheduler Rate Control Register */
+ #define MTK_QDMA_TX_SCH_MAX_WFQ		BIT(15)
++#define MTK_QDMA_TX_SCH_RATE_EN		BIT(11)
++#define MTK_QDMA_TX_SCH_RATE_MAN	GENMASK(10, 4)
++#define MTK_QDMA_TX_SCH_RATE_EXP	GENMASK(3, 0)
+ 
+ /* QDMA Global Configuration Register */
+ #define MTK_RX_2B_OFFSET	BIT(31)
+@@ -1243,6 +1247,8 @@ struct mtk_reg_map {
+  * @foe_entry_size		Foe table entry size.
+  * @has_accounting		Bool indicating support for accounting of
+  *				offloaded flows.
++ * @has_htb			Bool indicating support for HTB offload to the
++ *				QDMA TX scheduler.
+  * @desc_shift			Tx/Rx DMA descriptor size (in power-of-2).
+  * @irq_done_mask		Rx irq done register mask.
+  * @dma_l4_valid		Rx DMA valid register mask.
+@@ -1263,6 +1269,7 @@ struct mtk_soc_data {
+ 	u16		foe_entry_size;
+ 	netdev_features_t hw_features;
+ 	bool		has_accounting;
++	bool		has_htb;
+ 	bool		disable_pll_modes;
+ 	struct {
+ 		u32	desc_shift;
+@@ -1286,6 +1293,35 @@ struct mtk_soc_data {
+ /* currently no SoC has more than 3 macs */
+ #define MTK_MAX_DEVS	3
+ 
++/* TX queues used for HTB offload. The ones below are for the MACs and for up to
++ * five switch ports.
++ */
++#define MTK_HTB_QUEUE_BASE	8
++#define MTK_HTB_NUM_QUEUES	8
++
++struct mtk_htb_class {
++	u16	classid;
++	u8	prio;
++	u8	slot;	/* hardware queue - MTK_HTB_QUEUE_BASE */
++	u64	rate;	/* bytes per second */
++	u64	ceil;
++};
++
++/* struct mtk_htb -	State of the HTB offload, protected by RTNL
++ * @dev:		The netdev using it, NULL if there is none
++ * @major:		Major number of the qdisc handle
++ * @defcls:		Minor number of the default class
++ * @root:		The top-level class
++ * @leaf:		The class of each netdev TX queue
++ */
++struct mtk_htb {
++	struct net_device	*dev;
++	u16			major;
++	u16			defcls;
++	struct mtk_htb_class	root;
++	struct mtk_htb_class	leaf[MTK_HTB_NUM_QUEUES];
++};
++
+ /* struct mtk_eth -	This is the main datasructure for holding the state
+  *			of the driver
+  * @dev:		The device pointer
+@@ -1389,6 +1425,7 @@ struct mtk_eth {
+ 
+ 	struct mtk_ppe			*ppe[3];
+ 	struct rhashtable		flow_table;
++	struct mtk_htb			htb;
+ 
+ 	struct bpf_prog			__rcu *prog;
+ 
+@@ -1574,6 +1611,15 @@ int mtk_gmac_gephy_path_setup(struct mtk
+ int mtk_gmac_rgmii_path_setup(struct mtk_eth *eth, int mac_id);
+ int mtk_gmac_usxgmii_path_setup(struct mtk_eth *eth, int mac_id);
+ 
++struct tc_htb_qopt_offload;
++
++void mtk_htb_apply(struct mtk_eth *eth);
++int mtk_htb_get_queue(struct mtk_eth *eth, const struct net_device *dev,
++		      u32 priority);
++int mtk_htb_hw_queue(struct mtk_eth *eth, const struct net_device *dev,
++		     int queue);
++int mtk_htb_setup_tc(struct net_device *dev, struct tc_htb_qopt_offload *opt);
++
+ int mtk_eth_offload_init(struct mtk_eth *eth, u8 id);
+ int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
+ 		     void *type_data);
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/mtk_htb.c
+@@ -0,0 +1,591 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* HTB offload to the QDMA TX scheduler
++ *
++ * The QDMA engine has a number of physical TX queues, each with a guaranteed
++ * (min) rate, a maximum rate and a weight. Every queue is attached to one of
++ * two schedulers, which can be rate limited as a whole.
++ *
++ * Scheduler 0 keeps serving the per-port queues. Scheduler 1 and the queues
++ * from MTK_HTB_QUEUE_BASE up are handed to a single netdev:
++ *
++ *   top-level class	-> scheduler 1, ceil is its rate limit
++ *   leaf class		-> TX queue, rate is min rate, ceil is max rate
++ *
++ * With strict priority, a higher hardware queue is served first. Netdev queues
++ * are assigned by the HTB core and cannot be reordered, so there is a mapping
++ * from these to hardware queues that are ordered by the prio of the classes.
++ *
++ * Packets and offloaded flows select their class through skb->priority.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/math64.h>
++#include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
++#include <net/dsa.h>
++#include <net/pkt_cls.h>
++#include <net/pkt_sched.h>
++#include "mtk_eth_soc.h"
++
++#define MTK_HTB_RATE_MAN_MAX	127
++#define MTK_HTB_RATE_EXP_MAX	9
++#define MTK_HTB_WEIGHT_MAX	15
++
++/* All queues share 2048 buffers. A class that gets more traffic than it may send
++ * fills them up, so reserve some for each class. Reserve more for the queues of
++ * the other ports, whose traffic must not suffer from the limits set here. This
++ * also bounds the backlog of the classes.
++ */
++#define MTK_HTB_RES_THRES	50
++#define MTK_HTB_RES_THRES_OTHER	128
++
++/* The hardware takes rates as man * 10^exp kbit/s, use the closest one. The
++ * vendor code does not use an exponent of 1 on MT7621. Returns the actual rate
++ * in kbit/s.
++ */
++static u64 mtk_htb_encode_rate(u64 bytes_ps, u32 *man, u32 *exp)
++{
++	u64 kbps = DIV_ROUND_CLOSEST_ULL(bytes_ps, 125);
++	u64 val = kbps;
++	u32 div = 1;
++
++	*exp = 0;
++	if (kbps >= 100) {
++		div = 100;
++		*exp = 2;
++		val = DIV_ROUND_CLOSEST_ULL(kbps, div);
++	}
++
++	/* up to 127 Gbit/s, div does not overflow */
++	while (val > MTK_HTB_RATE_MAN_MAX && *exp < MTK_HTB_RATE_EXP_MAX) {
++		/* the next step after 127 is 130 */
++		if (kbps * 2 < 257ULL * div)
++			break;
++
++		div *= 10;
++		(*exp)++;
++		val = DIV_ROUND_CLOSEST_ULL(kbps, div);
++	}
++
++	*man = clamp_t(u64, val, 1, MTK_HTB_RATE_MAN_MAX);
++
++	return (u64)*man * div;
++}
++
++static void mtk_htb_write_resv(struct mtk_eth *eth, unsigned int queue, u32 resv)
++{
++	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++	u32 ofs = MTK_QTX_OFFSET * (queue % MTK_QTX_PER_PAGE);
++
++	mtk_w32(eth, queue / MTK_QTX_PER_PAGE, reg_map->qdma.page);
++	mtk_w32(eth, (resv << 8) | resv, reg_map->qdma.qtx_cfg + ofs);
++}
++
++static void mtk_htb_write_sch(struct mtk_eth *eth, unsigned int queue, u32 sch)
++{
++	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++	u32 ofs = MTK_QTX_OFFSET * (queue % MTK_QTX_PER_PAGE);
++
++	mtk_w32(eth, queue / MTK_QTX_PER_PAGE, reg_map->qdma.page);
++	mtk_w32(eth, sch, reg_map->qdma.qtx_sch + ofs);
++}
++
++static struct mtk_htb_class *mtk_htb_leaf_by_slot(struct mtk_htb *htb, int slot)
++{
++	int i;
++
++	for (i = 0; i < MTK_HTB_NUM_QUEUES; i++)
++		if (htb->leaf[i].classid && htb->leaf[i].slot == slot)
++			return &htb->leaf[i];
++
++	return NULL;
++}
++
++/* Find a hardware queue for a class, above the ones of all classes with a lower
++ * priority and below the ones with a higher priority (which is a lower prio).
++ * The queue of a class must not change later, as offloaded flows refer to it.
++ * Leave gaps for classes that are added later. There is not always one, so it
++ * is best to add classes in the order of prio.
++ */
++static int mtk_htb_find_slot(struct mtk_htb *htb, u8 prio)
++{
++	int want = MTK_HTB_NUM_QUEUES - 1 - prio;
++	int lo = 0, hi = MTK_HTB_NUM_QUEUES - 1;
++	int best = -ENOSPC;
++	int i;
++
++	for (i = 0; i < MTK_HTB_NUM_QUEUES; i++) {
++		struct mtk_htb_class *leaf = &htb->leaf[i];
++
++		if (!leaf->classid)
++			continue;
++		if (leaf->prio > prio)
++			lo = max(lo, leaf->slot + 1);
++		else if (leaf->prio < prio)
++			hi = min(hi, leaf->slot - 1);
++	}
++
++	for (i = lo; i <= hi; i++) {
++		if (mtk_htb_leaf_by_slot(htb, i))
++			continue;
++		if (best < 0 || abs(i - want) < abs(best - want))
++			best = i;
++	}
++
++	return best;
++}
++
++/* A packet can have to wait until all buffers that a class can get are sent at
++ * the rate of the class. The watchdog must not take that for a hang, as it may
++ * reset the whole ethernet engine.
++ */
++static void mtk_htb_set_watchdog(struct mtk_eth *eth, u64 min_kbps)
++{
++	u32 buffers = eth->soc->tx.fq_dma_size -
++		      MTK_HTB_QUEUE_BASE * MTK_HTB_RES_THRES_OTHER;
++	u64 ms = div64_u64((u64)buffers * MTK_QDMA_PAGE_SIZE * 8,
++			   max(min_kbps, 1));
++
++	eth->htb.dev->watchdog_timeo = MTK_WATCHDOG_TIMEO + msecs_to_jiffies(ms);
++}
++
++/* Write the complete scheduler state. Also called after the TX ring setup has
++ * reset it to the defaults.
++ */
++void mtk_htb_apply(struct mtk_eth *eth)
++{
++	struct mtk_htb *htb = &eth->htb;
++	u64 kbps, sum_kbps = 0, min_kbps = U64_MAX;
++	u32 man, exp, val, sch;
++	bool strict = false;
++	u64 max_rate = 1;
++	int prio = -1;
++	int i;
++
++	if (!eth->soc->has_htb)
++		return;
++
++	for (i = 0; i < MTK_HTB_NUM_QUEUES; i++) {
++		if (!htb->leaf[i].classid)
++			continue;
++
++		max_rate = max(max_rate, htb->leaf[i].rate);
++		if (prio >= 0 && prio != htb->leaf[i].prio)
++			strict = true;
++		prio = htb->leaf[i].prio;
++	}
++
++	for (i = 0; i < MTK_HTB_QUEUE_BASE; i++)
++		mtk_htb_write_resv(eth, i, htb->dev ? MTK_HTB_RES_THRES_OTHER :
++						      QDMA_RES_THRES);
++
++	for (i = 0; i < MTK_HTB_NUM_QUEUES; i++) {
++		struct mtk_htb_class *leaf = mtk_htb_leaf_by_slot(htb, i);
++
++		val = MTK_QTX_SCH_LEAKY_BUCKET_EN |
++		      MTK_QTX_SCH_LEAKY_BUCKET_SIZE |
++		      MTK_QTX_SCH_MIN_RATE_EN;
++		if (htb->dev)
++			val |= MTK_QTX_SCH_TX_SEL;
++
++		if (leaf) {
++			/* If all classes have the same prio, bandwidth beyond
++			 * the guaranteed rates is shared in proportion to
++			 * these, like in software HTB.
++			 */
++			u32 weight = div64_u64(leaf->rate * MTK_HTB_WEIGHT_MAX,
++					       max_rate);
++
++			kbps = mtk_htb_encode_rate(leaf->rate, &man, &exp);
++			min_kbps = min(min_kbps, kbps);
++			sum_kbps += kbps;
++			val |= FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, man) |
++			       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, exp);
++
++			mtk_htb_encode_rate(leaf->ceil, &man, &exp);
++			val |= MTK_QTX_SCH_MAX_RATE_EN |
++			       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN, man) |
++			       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP, exp) |
++			       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT,
++					  max(weight, 1));
++		} else {
++			/* same as the default: 10 Mbps, no maximum */
++			val |= FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, 1) |
++			       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, 4);
++		}
++
++		mtk_htb_write_resv(eth, MTK_HTB_QUEUE_BASE + i,
++				   leaf ? MTK_HTB_RES_THRES : QDMA_RES_THRES);
++		mtk_htb_write_sch(eth, MTK_HTB_QUEUE_BASE + i, val);
++	}
++
++	sch = strict ? 0 : MTK_QDMA_TX_SCH_MAX_WFQ;
++	if (htb->root.classid) {
++		kbps = mtk_htb_encode_rate(htb->root.ceil, &man, &exp);
++		/* guaranteed more than there is */
++		if (sum_kbps > kbps)
++			min_kbps = div64_u64(min_kbps * kbps, sum_kbps);
++		sch |= MTK_QDMA_TX_SCH_RATE_EN |
++		       FIELD_PREP(MTK_QDMA_TX_SCH_RATE_MAN, man) |
++		       FIELD_PREP(MTK_QDMA_TX_SCH_RATE_EXP, exp);
++	}
++
++	/* scheduler 1 is in the upper half, scheduler 0 stays unlimited */
++	mtk_w32(eth, (sch << 16) | MTK_QDMA_TX_SCH_MAX_WFQ,
++		eth->soc->reg_map->qdma.tx_sch_rate);
++
++	if (htb->dev)
++		mtk_htb_set_watchdog(eth, min_kbps);
++}
++
++static int mtk_htb_find_leaf(struct mtk_htb *htb, u16 classid)
++{
++	int i;
++
++	if (!classid)
++		return -ENOENT;
++
++	for (i = 0; i < MTK_HTB_NUM_QUEUES; i++)
++		if (READ_ONCE(htb->leaf[i].classid) == classid)
++			return i;
++
++	return -ENOENT;
++}
++
++/* Return the TX queue for a packet or flow of the given priority, or a negative
++ * error if it does not belong to a class. Called without RTNL: racing with a
++ * configuration change at worst selects the wrong one of the HTB queues.
++ */
++int mtk_htb_get_queue(struct mtk_eth *eth, const struct net_device *dev,
++		      u32 priority)
++{
++	struct mtk_htb *htb = &eth->htb;
++	int idx = -ENOENT;
++
++	if (READ_ONCE(htb->dev) != dev)
++		return -ENOENT;
++
++	if (TC_H_MAJ(priority) >> 16 == READ_ONCE(htb->major))
++		idx = mtk_htb_find_leaf(htb, TC_H_MIN(priority));
++	if (idx < 0)
++		idx = mtk_htb_find_leaf(htb, READ_ONCE(htb->defcls));
++	if (idx < 0)
++		return idx;
++
++	return MTK_HTB_QUEUE_BASE + idx;
++}
++
++/* Translate a netdev TX queue to a hardware queue */
++int mtk_htb_hw_queue(struct mtk_eth *eth, const struct net_device *dev,
++		     int queue)
++{
++	struct mtk_htb *htb = &eth->htb;
++
++	if (queue < MTK_HTB_QUEUE_BASE ||
++	    queue >= MTK_HTB_QUEUE_BASE + MTK_HTB_NUM_QUEUES ||
++	    READ_ONCE(htb->dev) != dev)
++		return queue;
++
++	queue -= MTK_HTB_QUEUE_BASE;
++
++	return MTK_HTB_QUEUE_BASE + READ_ONCE(htb->leaf[queue].slot);
++}
++
++static void mtk_htb_set_class(struct mtk_htb_class *cl, u16 classid, u8 prio,
++			      u64 rate, u64 ceil)
++{
++	cl->prio = prio;
++	cl->rate = rate;
++	cl->ceil = ceil;
++	WRITE_ONCE(cl->classid, classid);
++}
++
++/* Assign a class to a leaf, which can be in use by the parent or child that it
++ * replaces.
++ */
++static int mtk_htb_set_leaf(struct mtk_htb *htb, int idx, u16 classid, u8 prio,
++			    u64 rate, u64 ceil)
++{
++	struct mtk_htb_class *leaf = &htb->leaf[idx];
++	u16 old_classid = leaf->classid;
++	int slot;
++
++	WRITE_ONCE(leaf->classid, 0);
++	slot = mtk_htb_find_slot(htb, prio);
++	if (slot < 0) {
++		WRITE_ONCE(leaf->classid, old_classid);
++		return slot;
++	}
++
++	WRITE_ONCE(leaf->slot, slot);
++	mtk_htb_set_class(leaf, classid, prio, rate, ceil);
++
++	return 0;
++}
++
++static u8 mtk_htb_prio(struct tc_htb_qopt_offload *opt)
++{
++	return min_t(u8, opt->prio, TC_HTB_NUMPRIO - 1);
++}
++
++static int mtk_htb_check_params(struct tc_htb_qopt_offload *opt)
++{
++	if (opt->quantum) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "HTB offload doesn't support quantum");
++		return -EOPNOTSUPP;
++	}
++
++	if (opt->ceil < opt->rate) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "ceil is lower than rate");
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int mtk_htb_create(struct net_device *dev,
++			  struct tc_htb_qopt_offload *opt)
++{
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_eth *eth = mac->hw;
++	struct mtk_htb *htb = &eth->htb;
++	int i, err;
++
++	if (htb->dev) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "HTB offload is already in use");
++		return -EBUSY;
++	}
++
++	if (netdev_uses_dsa(dev)) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "HTB offload isn't supported on a DSA conduit");
++		return -EOPNOTSUPP;
++	}
++
++	/* The queues of the classes must not have a qdisc yet, see mtk_open() */
++	if (dev->real_num_tx_queues > MTK_HTB_QUEUE_BASE) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "interface has to be brought up first");
++		return -EBUSY;
++	}
++
++	/* DSA user port queues follow those of the MACs */
++	for (i = 0; i < MTK_MAX_DEVS; i++) {
++		struct dsa_port *dp;
++		int last;
++
++		if (!eth->netdev[i] || !netdev_uses_dsa(eth->netdev[i]))
++			continue;
++
++		last = eth->mac[i]->dsa_queue_base - 1;
++		dsa_switch_for_each_user_port(dp, eth->netdev[i]->dsa_ptr->ds)
++			last++;
++
++		if (last >= MTK_HTB_QUEUE_BASE) {
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "TX queues are in use by switch ports");
++			return -EBUSY;
++		}
++	}
++
++	err = netif_set_real_num_tx_queues(dev, dev->num_tx_queues);
++	if (err)
++		return err;
++
++	WRITE_ONCE(htb->major, opt->parent_classid);
++	WRITE_ONCE(htb->defcls, opt->classid);
++	WRITE_ONCE(htb->dev, dev);
++	mtk_htb_apply(eth);
++
++	return 0;
++}
++
++static void mtk_htb_destroy(struct net_device *dev)
++{
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_eth *eth = mac->hw;
++
++	WRITE_ONCE(eth->htb.dev, NULL);
++	memset(&eth->htb, 0, sizeof(eth->htb));
++	mtk_htb_apply(eth);
++	dev->watchdog_timeo = MTK_WATCHDOG_TIMEO;
++	netif_set_real_num_tx_queues(dev, MTK_MAX_DEVS);
++}
++
++static int mtk_htb_leaf_alloc(struct mtk_htb *htb,
++			      struct tc_htb_qopt_offload *opt)
++{
++	int i, err;
++
++	if (opt->parent_classid == TC_HTB_CLASSID_ROOT) {
++		if (htb->root.classid) {
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "only one top-level class is supported");
++			return -EOPNOTSUPP;
++		}
++	} else if (opt->parent_classid != htb->root.classid) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "only two levels of classes are supported");
++		return -EOPNOTSUPP;
++	}
++
++	for (i = 0; i < MTK_HTB_NUM_QUEUES; i++)
++		if (!htb->leaf[i].classid)
++			break;
++
++	if (i == MTK_HTB_NUM_QUEUES) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "no free TX queue");
++		return -ENOSPC;
++	}
++
++	err = mtk_htb_set_leaf(htb, i, opt->classid, mtk_htb_prio(opt),
++			       opt->rate, opt->ceil);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "no free TX queue between the classes of higher and lower prio");
++		return err;
++	}
++
++	if (opt->parent_classid == TC_HTB_CLASSID_ROOT)
++		mtk_htb_set_class(&htb->root, opt->classid, mtk_htb_prio(opt),
++				  opt->rate, opt->ceil);
++	opt->qid = MTK_HTB_QUEUE_BASE + i;
++
++	return 0;
++}
++
++/* First child of a leaf class: it takes over the queue of its parent */
++static int mtk_htb_leaf_to_inner(struct mtk_htb *htb,
++				 struct tc_htb_qopt_offload *opt)
++{
++	int idx;
++
++	if (opt->parent_classid != htb->root.classid) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "only two levels of classes are supported");
++		return -EOPNOTSUPP;
++	}
++
++	idx = mtk_htb_find_leaf(htb, opt->parent_classid);
++	if (idx < 0)
++		return idx;
++
++	return mtk_htb_set_leaf(htb, idx, opt->classid, mtk_htb_prio(opt),
++				opt->rate, opt->ceil);
++}
++
++static int mtk_htb_leaf_del(struct mtk_htb *htb,
++			    struct tc_htb_qopt_offload *opt)
++{
++	int idx = mtk_htb_find_leaf(htb, opt->classid);
++
++	if (idx < 0)
++		return idx;
++
++	mtk_htb_set_class(&htb->leaf[idx], 0, 0, 0, 0);
++	if (opt->classid == htb->root.classid)
++		mtk_htb_set_class(&htb->root, 0, 0, 0, 0);
++
++	return 0;
++}
++
++/* Last child of the top-level class: that one becomes a leaf again and takes
++ * over the queue.
++ */
++static int mtk_htb_leaf_del_last(struct mtk_htb *htb,
++				 struct tc_htb_qopt_offload *opt)
++{
++	int idx = mtk_htb_find_leaf(htb, opt->classid);
++
++	if (idx < 0)
++		return idx;
++
++	return mtk_htb_set_leaf(htb, idx, htb->root.classid, htb->root.prio,
++				htb->root.rate, htb->root.ceil);
++}
++
++static int mtk_htb_modify(struct mtk_htb *htb, struct tc_htb_qopt_offload *opt)
++{
++	int idx = mtk_htb_find_leaf(htb, opt->classid);
++	bool root = opt->classid == htb->root.classid;
++
++	if (idx < 0 && !root)
++		return -ENOENT;
++
++	if (idx >= 0) {
++		if (htb->leaf[idx].prio != mtk_htb_prio(opt)) {
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "prio of a class can't be changed");
++			return -EOPNOTSUPP;
++		}
++		mtk_htb_set_class(&htb->leaf[idx], opt->classid,
++				  mtk_htb_prio(opt), opt->rate, opt->ceil);
++	}
++	if (root)
++		mtk_htb_set_class(&htb->root, opt->classid, mtk_htb_prio(opt),
++				  opt->rate, opt->ceil);
++
++	return 0;
++}
++
++int mtk_htb_setup_tc(struct net_device *dev, struct tc_htb_qopt_offload *opt)
++{
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_eth *eth = mac->hw;
++	struct mtk_htb *htb = &eth->htb;
++	int err;
++
++	ASSERT_RTNL();
++
++	if (!eth->soc->has_htb)
++		return -EOPNOTSUPP;
++
++	if (opt->command == TC_HTB_CREATE)
++		return mtk_htb_create(dev, opt);
++
++	if (htb->dev != dev)
++		return -EINVAL;
++
++	switch (opt->command) {
++	case TC_HTB_DESTROY:
++		mtk_htb_destroy(dev);
++		return 0;
++	case TC_HTB_LEAF_QUERY_QUEUE:
++		err = mtk_htb_find_leaf(htb, opt->classid);
++		if (err < 0)
++			return err;
++		opt->qid = MTK_HTB_QUEUE_BASE + err;
++		return 0;
++	case TC_HTB_LEAF_ALLOC_QUEUE:
++		err = mtk_htb_check_params(opt);
++		if (!err)
++			err = mtk_htb_leaf_alloc(htb, opt);
++		break;
++	case TC_HTB_LEAF_TO_INNER:
++		err = mtk_htb_check_params(opt);
++		if (!err)
++			err = mtk_htb_leaf_to_inner(htb, opt);
++		break;
++	case TC_HTB_NODE_MODIFY:
++		err = mtk_htb_check_params(opt);
++		if (!err)
++			err = mtk_htb_modify(htb, opt);
++		break;
++	case TC_HTB_LEAF_DEL:
++		err = mtk_htb_leaf_del(htb, opt);
++		break;
++	case TC_HTB_LEAF_DEL_LAST:
++	case TC_HTB_LEAF_DEL_LAST_FORCE:
++		err = mtk_htb_leaf_del_last(htb, opt);
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	if (!err)
++		mtk_htb_apply(eth);
++
++	return err;
++}
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -236,7 +236,8 @@ mtk_flow_get_dsa_port(struct net_device
+ static int
+ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+ 			   struct net_device *dev, const u8 *dest_mac,
+-			   int *wed_index, u16 *wcid, unsigned int num_tags)
++			   int *wed_index, u16 *wcid, unsigned int num_tags,
++			   u32 priority)
+ {
+ 	struct mtk_wdma_info info = {};
+ 	struct mtk_mac *mac;
+@@ -298,7 +299,11 @@ mtk_flow_set_output_device(struct mtk_et
+ 		mac = netdev_priv(dev);
+ 		queue = mac->dsa_queue_base + mac->dsa_port_rank[dsa_port];
+ 	} else {
+-		queue = pse_port - 1;
++		queue = mtk_htb_get_queue(eth, dev, priority);
++		if (queue < 0)
++			queue = pse_port - 1;
++		else
++			queue = mtk_htb_hw_queue(eth, dev, queue);
+ 	}
+ 	mtk_foe_entry_set_queue(eth, foe, queue);
+ 
+@@ -339,6 +344,7 @@ mtk_flow_offload_replace(struct mtk_eth
+ 	struct mtk_flow_entry *entry;
+ 	int offload_type = 0;
+ 	int wed_index = -1;
++	u32 priority = 0;
+ 	u16 addr_type = 0;
+ 	u16 wcid = 0;
+ 	u8 l4proto = 0;
+@@ -447,6 +453,8 @@ mtk_flow_offload_replace(struct mtk_eth
+ 			odev = act->dev;
+ 			break;
+ 		case FLOW_ACTION_PRIORITY:
++			priority = act->priority;
++			break;
+ 		case FLOW_ACTION_CSUM:
+ 			break;
+ 		case FLOW_ACTION_VLAN_PUSH:
+@@ -551,7 +559,8 @@ mtk_flow_offload_replace(struct mtk_eth
+ 
+ 	err = mtk_flow_set_output_device(eth, &foe, odev, data.eth.h_dest,
+ 					 &wed_index, &wcid,
+-					 data.vlan.num + data.pppoe.num);
++					 data.vlan.num + data.pppoe.num,
++					 priority);
+ 	if (err)
+ 		return err;
+ 
+@@ -838,6 +847,8 @@ int mtk_eth_setup_tc(struct net_device *
+ 	case TC_SETUP_BLOCK:
+ 	case TC_SETUP_FT:
+ 		return mtk_eth_setup_tc_block(dev, type_data);
++	case TC_SETUP_QDISC_HTB:
++		return mtk_htb_setup_tc(dev, type_data);
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
