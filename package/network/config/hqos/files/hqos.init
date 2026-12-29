@@ -1,0 +1,467 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=25
+USE_PROCD=1
+
+TABLE='inet hqos'
+# Major number of the class IDs, in hex. The rules set these as priority of
+# packets, which other HTB qdiscs look at too, so do not use a common one like 1.
+MAJOR=7621
+# The firewall includes this through a link in /usr/share/nftables.d, as stopping
+# it deletes all tables
+RULES=/var/run/hqos.nft
+# fw4 holds this while it renders and loads its ruleset
+FW4_LOCK=/var/run/fw4.lock
+MAX_CLASSES=8
+
+log() {
+	logger -s -t hqos -p "daemon.$1" "$2"
+}
+
+# parse_rate <variable> <rate>: convert to kbit/s
+parse_rate() {
+	local num="${2%[kmg]bit}" mult
+
+	case "$2" in
+	*kbit) mult=1;;
+	*mbit) mult=1000;;
+	*gbit) mult=1000000;;
+	*) return 1;;
+	esac
+
+	case "$num" in
+	''|0*|*[!0-9]*|????????*) return 1;;
+	esac
+
+	num=$((num * mult))
+	[ "$num" -le 2000000 ] || return 1
+	export -n "$1=$num"
+}
+
+# round_rate <variable> <kbit/s> [down]: get a rate that the hardware can do,
+# which is up to 127 times a power of ten, but not of 10 kbit/s. The next step
+# after 127 is 130.
+round_rate() {
+	local kbit="$2" div=1 max
+
+	[ "$kbit" -lt 100 ] || div=100
+	while :; do
+		[ "$3" = down ] || kbit=$(($2 + div / 2))
+		[ $((kbit / div)) -gt 127 ] || break
+		[ "$3" = down ] && max=$((130 * div)) || max=$(((257 * div + 1) / 2))
+		if [ "$2" -lt "$max" ]; then
+			kbit=$((127 * div))
+			break
+		fi
+		div=$((div * 10))
+	done
+	export -n "$1=$((kbit / div * div))"
+}
+
+load_class() {
+	local name="$1" rate ceil prio rate_kbit ceil_kbit
+
+	config_get rate "$name" rate 100kbit
+	config_get ceil "$name" ceil "${limit}kbit"
+	config_get prio "$name" prio 0
+
+	if ! parse_rate rate_kbit "$rate" || ! parse_rate ceil_kbit "$ceil"; then
+		log err "class $name: invalid rate or ceil, use for example 10mbit"
+		failed=1
+		return
+	fi
+
+	case "$prio" in
+	[0-7]) ;;
+	*)
+		log err "class $name: prio has to be 0 to 7"
+		failed=1
+		return
+	;;
+	esac
+
+	if [ "$rate_kbit" -gt "$ceil_kbit" ] || [ "$rate_kbit" -gt "$limit" ]; then
+		log err "class $name: rate is higher than ceil or the total rate"
+		failed=1
+		return
+	fi
+
+	# The total can be lower than configured, as it is rounded down
+	[ "$ceil_kbit" -le "$total" ] || ceil_kbit="$total"
+	[ "$rate_kbit" -le "$total" ] || rate_kbit="$total"
+
+	round_rate rate "$rate_kbit"
+	round_rate ceil "$ceil_kbit"
+	[ "$rate" = "$rate_kbit" ] ||
+		log notice "class $name: using a rate of ${rate}kbit, the closest possible"
+	[ "$ceil" = "$ceil_kbit" ] ||
+		log notice "class $name: using a ceil of ${ceil}kbit, the closest possible"
+
+	case " $prios " in
+	*" $prio "*) shared_prio=1;;
+	esac
+	append prios "$prio"
+
+	export -n "classid_$name=$(printf "$MAJOR:%x" $((16 + num_classes)))"
+	num_classes=$((num_classes + 1))
+	sum=$((sum + rate))
+	append classes "$prio $name $rate $ceil" "$N"
+	append layout "$name:$prio"
+}
+
+# match_set <variable> <characters allowed> <values>: make an nftables set
+match_set() {
+	local var="$1" allowed="$2" value set
+
+	shift 2
+	for value in $*; do
+		case "$value" in
+		*[!$allowed]*) return 1;;
+		esac
+		append set "$value" ", "
+	done
+	export -n "$var=${set:+{ $set \}}"
+}
+
+load_rule() {
+	local cfg="$1" enabled class classid local_ip remote_ip proto port local_port
+	local ip ip4 ip6 remote4 remote6 l4 dst from_src to_src verdict
+	local family addrs remotes
+
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" = 1 ] || return
+
+	config_get class "$cfg" class
+	config_get local_ip "$cfg" local_ip
+	config_get remote_ip "$cfg" remote_ip
+	config_get proto "$cfg" proto
+	config_get port "$cfg" port
+	config_get local_port "$cfg" local_port
+
+	case "$class" in
+	''|*[!a-zA-Z0-9_]*) ;;
+	*) eval "classid=\$classid_$class";;
+	esac
+	if [ -z "$classid" ]; then
+		log err "rule $cfg: class '$class' does not exist, ignoring the rule"
+		return
+	fi
+
+	if [ -z "$local_ip$remote_ip$proto$port$local_port" ]; then
+		log err "rule $cfg: nothing to match, ignoring the rule"
+		return
+	fi
+
+	if [ -n "$local_port" ] && [ -z "$local_ip" ]; then
+		log err "rule $cfg: local_port needs local_ip, ignoring the rule"
+		return
+	fi
+
+	[ -z "$port$local_port" ] || proto="${proto:-tcp udp}"
+
+	for ip in $local_ip; do
+		case "$ip" in
+		*:*) append ip6 "$ip";;
+		*) append ip4 "$ip";;
+		esac
+	done
+	for ip in $remote_ip; do
+		case "$ip" in
+		*:*) append remote6 "$ip";;
+		*) append remote4 "$ip";;
+		esac
+	done
+
+	if ! match_set l4 'a-z0-9-' "$proto" ||
+	   ! match_set dst '0-9-' "$port" ||
+	   ! match_set from_src '0-9-' "$local_port" ||
+	   ! match_set ip4 '0-9./' "$ip4" ||
+	   ! match_set ip6 '0-9a-fA-F:./' "$ip6" ||
+	   ! match_set remote4 '0-9./' "$remote4" ||
+	   ! match_set remote6 '0-9a-fA-F:./' "$remote6"; then
+		log err "rule $cfg: invalid value, ignoring the rule"
+		return
+	fi
+
+	to_src="${from_src:+ct reply proto-src $from_src }"
+	from_src="${from_src:+ct original proto-src $from_src }"
+	l4="${l4:+meta l4proto $l4 }"
+	dst="${dst:+ct original proto-dst $dst }"
+	verdict="counter meta priority set $classid accept comment \"$cfg: $class\""
+
+	# Match on the connection, not on the packet: the priority has to be the
+	# same in both directions, as either can trigger flow offloading. This
+	# also gives the address and ports of the device before NAT.
+	local rules=
+	if [ -z "$local_ip$remote_ip" ]; then
+		append rules "$l4$dst$verdict" "$N"
+	else
+		for family in ip ip6; do
+			[ "$family" = ip ] && addrs="$ip4" || addrs="$ip6"
+			[ "$family" = ip ] && remotes="$remote4" || remotes="$remote6"
+			# each of the options has to match, if it is set
+			[ -n "$addrs" ] || [ -z "$local_ip" ] || continue
+			[ -n "$remotes" ] || [ -z "$remote_ip" ] || continue
+			# opened by the device, and to the device
+			append rules "$l4$dst$from_src${addrs:+ct original $family saddr $addrs }${remotes:+ct original $family daddr $remotes }$verdict" "$N"
+			append rules "$l4$dst$to_src${addrs:+ct reply $family saddr $addrs }${remotes:+ct original $family saddr $remotes }$verdict" "$N"
+		done
+	fi
+
+	if [ -z "$rules" ]; then
+		log err "rule $cfg: local_ip and remote_ip need the same IP version, ignoring the rule"
+		return
+	fi
+
+	if ! ruleset "$rules" | nft -c -f - 2>/dev/null; then
+		log err "rule $cfg: rejected by nftables, ignoring the rule"
+		return
+	fi
+
+	append nft_rules "$rules" "$N"
+}
+
+ruleset() {
+	cat <<-EOT
+		# default $default_id, classes $layout
+		table $TABLE
+		delete table $TABLE
+		table $TABLE {
+			chain classify {
+				$1
+			}
+
+			# before the rule of the firewall that offloads flows
+			chain forward {
+				type filter hook forward priority mangle; policy accept;
+				jump classify
+			}
+
+			chain output {
+				type filter hook output priority mangle; policy accept;
+				jump classify
+			}
+		}
+	EOT
+}
+
+get_active_device() {
+	tc qdisc show 2>/dev/null | sed -n "s/^qdisc htb $MAJOR: dev \([^ ]*\) root offloaded .*/\1/p"
+}
+
+is_up() {
+	local flags
+
+	read -r flags 2>/dev/null < "/sys/class/net/$1/flags" && [ $((flags & 1)) = 1 ]
+}
+
+# flush_flows [interface]: flows that are already offloaded keep their queue, so
+# have them offloaded again. The interface is set if this runs because it came up.
+flush_flows() {
+	nft list flowtable inet fw4 ft >/dev/null 2>&1 || return 0
+
+	# Hotplug is about to reload the firewall for it, see 20-firewall
+	[ -n "$1" ] && /etc/init.d/firewall enabled &&
+		fw4 -q network "$1" >/dev/null 2>&1 && return 0
+
+	/etc/init.d/firewall reload >/dev/null 2>&1
+}
+
+# load_rules <rules>: replace the table, and the file for the firewall. Do not
+# let the file change between fw4 finding it and nft opening it, as a missing
+# file makes nft reject the whole firewall.
+load_rules() {
+	{
+		flock -x 1001
+
+		ruleset "$1" > "$RULES.tmp" &&
+			nft -f "$RULES.tmp" &&
+			mv "$RULES.tmp" "$RULES" && return
+
+		rm -f "$RULES.tmp"
+		return 1
+	} 1001>"$FW4_LOCK"
+}
+
+unload_rules() {
+	{
+		flock -x 1001
+		rm -f "$RULES"
+		nft delete table $TABLE 2>/dev/null
+	} 1001>"$FW4_LOCK"
+}
+
+remove_qdisc() {
+	local dev="$(get_active_device)"
+
+	[ -n "$dev" ] && tc qdisc del dev "$dev" root
+}
+
+# Returns whether QoS was active. Do not call this with the lock held, and
+# release it before reloading the firewall, which takes it too.
+cleanup() {
+	local dev="$(get_active_device)"
+
+	remove_qdisc
+	unload_rules
+	[ -n "$dev" ]
+}
+
+run_tc() {
+	local out
+
+	out="$(tc "$@" 2>&1)" && return
+	log err "tc $*: $out"
+	return 1
+}
+
+# is_same_layout <device> <rules>: whether only rates differ from the active setup
+is_same_layout() {
+	[ "$(get_active_device)" = "$1" ] &&
+		nft list table $TABLE >/dev/null 2>&1 &&
+		[ "$(ruleset "$2")" = "$(cat "$RULES" 2>/dev/null)" ]
+}
+
+# setup_classes <add|change> <device>: "change" only sets the rates
+setup_classes() {
+	local action="$1" dev="$2" prio name rate ceil id last_prio rank=-1
+
+	[ "$action" = change ] ||
+		run_tc qdisc add dev "$dev" root handle "$MAJOR:" htb default "${default_id#*:}" offload || return 1
+	run_tc class "$action" dev "$dev" parent "$MAJOR:" classid "$MAJOR:1" htb \
+		rate "${total}kbit" ceil "${total}kbit" || return 1
+
+	# The driver needs queues in the order of prio. Adding the classes in that
+	# order, without gaps, makes sure that there always is a free one.
+	while read -r prio name rate ceil; do
+		[ "$prio" = "$last_prio" ] || rank=$((rank + 1))
+		last_prio="$prio"
+		eval "id=\$classid_$name"
+		run_tc class "$action" dev "$dev" parent "$MAJOR:1" classid "$id" htb \
+			rate "${rate}kbit" ceil "${ceil}kbit" prio "$rank" || return 1
+		[ "$action" = change ] && continue
+		# HTB defaults to a plain FIFO
+		run_tc qdisc add dev "$dev" parent "$id" fq_codel || return 1
+	done <<-EOT
+		$(echo "$classes" | sort -s -n -k1,1)
+	EOT
+}
+
+start_service() {
+	local enabled device rate default default_id total limit
+	local classes layout nft_rules prios shared_prio num_classes=0 sum=0 failed=
+
+	config_load hqos
+	config_get_bool enabled main enabled 0
+	config_get device main device wan
+	config_get rate main rate
+	config_get default main default
+
+	if [ "$enabled" != 1 ]; then
+		cleanup && flush_flows "$2"
+		return 0
+	fi
+
+	[ "$1" = if-needed ] && [ "$(get_active_device)" = "$device" ] &&
+		nft list table $TABLE >/dev/null 2>&1 && return 0
+
+	# From here on, keep the current setup if the new configuration is invalid
+	if ! parse_rate limit "$rate"; then
+		log err "invalid total rate '$rate', use for example 90mbit"
+		return 1
+	fi
+	round_rate total "$limit" down
+	[ "$total" = "$limit" ] ||
+		log notice "using a total rate of ${total}kbit, the next lower possible"
+
+	config_foreach load_class class
+	[ -z "$failed" ] || return 1
+
+	if [ "$num_classes" = 0 ] || [ "$num_classes" -gt "$MAX_CLASSES" ]; then
+		log err "there have to be 1 to $MAX_CLASSES classes"
+		return 1
+	fi
+
+	case "$default" in
+	''|*[!a-zA-Z0-9_]*) ;;
+	*) eval "default_id=\$classid_$default";;
+	esac
+	if [ -z "$default_id" ]; then
+		log err "default class '$default' does not exist"
+		return 1
+	fi
+
+	[ "$sum" -le "$total" ] ||
+		log warn "the classes are guaranteed more than the total rate"
+
+	[ -z "$shared_prio" ] || [ -z "$(echo "$prios" | tr -d "${prios%% *} ")" ] ||
+		log warn "classes with the same prio only share evenly if all classes have that prio"
+
+	if ! is_up "$device"; then
+		log notice "$device is not up yet, waiting for it"
+		cleanup && flush_flows "$2"
+		return 0
+	fi
+
+	config_foreach load_rule rule
+
+	# The classes keep their queues, so offloaded flows can stay
+	if is_same_layout "$device" "$nft_rules" && setup_classes change "$device"; then
+		log notice "changed the rates, limiting $device to ${total}kbit"
+		return 0
+	fi
+
+	# Replace the rules without removing them first. This can have to wait for
+	# the firewall, so keep the old limit until it is done.
+	if ! load_rules "$nft_rules" ||
+	   { remove_qdisc; ! setup_classes add "$device"; }; then
+		log err "setup failed, QoS is off"
+		cleanup
+		return 1
+	fi
+
+	flush_flows "$2"
+	log notice "limiting $device to ${total}kbit, $num_classes classes"
+}
+
+stop_service() {
+	cleanup && flush_flows
+	return 0
+}
+
+service_triggers() {
+	procd_add_reload_trigger hqos
+}
+
+status_service() {
+	local dev="$(get_active_device)" enabled device
+
+	if [ -z "$dev" ]; then
+		config_load hqos
+		config_get_bool enabled main enabled 0
+		config_get device main device wan
+
+		if [ "$enabled" = 0 ]; then
+			echo "inactive, not enabled in /etc/config/hqos"
+		elif ! is_up "$device"; then
+			echo "inactive, $device is not up"
+		else
+			echo "inactive, see logread -e hqos"
+		fi
+		return 3
+	fi
+
+	echo "active on $dev"
+	echo
+	echo "Classes:"
+	tc class show dev "$dev" | sed 's/^/  /'
+	echo
+	if ! nft list table $TABLE >/dev/null 2>&1; then
+		echo "Rules: none loaded, all traffic is in the default class."
+		echo "Is the firewall running? Otherwise try: service hqos restart"
+		return 1
+	fi
+	echo "Rules (only packets that were not offloaded are counted):"
+	nft list chain $TABLE classify | sed -n 's/^[[:space:]]*\(.*counter.*\)/  \1/p'
+}

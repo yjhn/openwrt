@@ -1,0 +1,5 @@
+#!/bin/sh
+
+[ "$ACTION" = ifup ] || exit 0
+
+/etc/init.d/hqos enabled && /etc/init.d/hqos start if-needed "$INTERFACE"
