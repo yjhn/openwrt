@@ -17,7 +17,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
-@@ -309,6 +309,11 @@ void nf_flow_table_free(struct nf_flowta
+@@ -313,6 +313,11 @@ void nf_flow_table_free(struct nf_flowta
  
  void flow_offload_teardown(struct flow_offload *flow);
  
@@ -115,7 +115,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  {
 --- /dev/null
 +++ b/net/netfilter/xt_FLOWOFFLOAD.c
-@@ -0,0 +1,734 @@
+@@ -0,0 +1,742 @@
 +/*
 + * Copyright (C) 2018-2021 Felix Fietkau <nbd@nbd.name>
 + *
@@ -282,6 +282,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 +xt_flowoffload_cleanup_hooks(struct xt_flowoffload_table *table)
 +{
 +	struct xt_flowoffload_hook *hook;
++	struct net_device *dev;
 +	bool active = false;
 +
 +restart:
@@ -292,12 +293,19 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 +			continue;
 +		}
 +
++		/* the netdev event handler can't find the hook anymore */
++		dev = hook->ops.dev;
++		dev_hold(dev);
 +		hlist_del(&hook->list);
 +		spin_unlock_bh(&hooks_lock);
-+		if (table->ft.flags & NF_FLOWTABLE_HW_OFFLOAD)
-+			table->ft.type->setup(&table->ft, hook->ops.dev,
-+					      FLOW_BLOCK_UNBIND);
 +		nf_unregister_net_hook(hook->net, &hook->ops);
++		if (table->ft.flags & NF_FLOWTABLE_HW_OFFLOAD) {
++			synchronize_net();
++			nf_flow_table_unbind_cleanup(&table->ft, dev);
++			table->ft.type->setup(&table->ft, dev,
++					      FLOW_BLOCK_UNBIND);
++		}
++		dev_put(dev);
 +		kfree(hook);
 +		goto restart;
 +	}

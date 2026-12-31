@@ -1,0 +1,309 @@
+From: Andrius Pukšta <andrius.puksta@gmail.com>
+Subject: [PATCH] netfilter: flowtable: remove flows before unbinding the
+ driver
+
+When nf_tables deletes a flowtable or takes a device out of it, it unbinds
+the driver first. The flows are removed after that, when the driver cannot
+be told anymore. They stay in the hardware, which keeps forwarding them
+with outdated settings, and their counters are lost. A reload of firewall4
+does this, as it replaces the flowtable.
+
+This was fixed once by commit 5acab91458ce ("netfilter: nf_tables: unbind
+callbacks from flowtable destroy path"), which unbound the driver after
+nf_flow_table_free(). The commit below moved it back before that, to
+balance the bind and unbind calls.
+
+Remove the flows first. nf_flow_table_gc_cleanup() is not enough for that:
+the gc skips flows that have offload work pending, and it only waits for
+that work afterwards. Finish it first instead, like nf_flow_table_free()
+does.
+
+Packets that still use the old rules can add flows, so wait for them
+before that. This must not happen while the commit is processed: the new
+rules are active by then, but sets with intervals are still empty, and
+packets would pass rules that should drop them. So only unregister the
+hooks there. Once the sets are complete, wait once for the whole commit,
+remove the flows, and then unbind all devices.
+
+A device that is taken out of a flowtable stays in its list until its
+flows are removed, so the rules offload them again. Unlink it first.
+
+xt_FLOWOFFLOAD has its own hooks, and has to call the cleanup itself.
+
+Fixes: 13210fc63f35 ("netfilter: nf_tables: imbalance in flowtable binding")
+Signed-off-by: Andrius Pukšta <andrius.puksta@gmail.com>
+---
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -57,6 +57,8 @@ struct nf_flowtable_type {
+ 	int				(*setup)(struct nf_flowtable *ft,
+ 						 struct net_device *dev,
+ 						 enum flow_block_command cmd);
++	void				(*cleanup)(struct nf_flowtable *ft,
++						   struct net_device *dev);
+ 	int				(*action)(struct net *net,
+ 						  struct flow_offload *flow,
+ 						  enum flow_offload_tuple_dir dir,
+@@ -302,6 +304,8 @@ struct flow_offload_tuple_rhash *flow_of
+ void nf_flow_table_gc_run(struct nf_flowtable *flow_table);
+ void nf_flow_table_gc_cleanup(struct nf_flowtable *flowtable,
+ 			      struct net_device *dev);
++void nf_flow_table_unbind_cleanup(struct nf_flowtable *flowtable,
++				  struct net_device *dev);
+ void nf_flow_table_cleanup(struct net_device *dev);
+ 
+ int nf_flow_table_init(struct nf_flowtable *flow_table);
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -806,6 +806,33 @@ void nf_flow_table_cleanup(struct net_de
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_table_cleanup);
+ 
++/* Remove the flows of a device, or all of them, from the hardware. This has to
++ * happen while the driver is bound. No packet may add flows anymore: unregister
++ * the hooks and call synchronize_net() before.
++ */
++void nf_flow_table_unbind_cleanup(struct nf_flowtable *flowtable,
++				  struct net_device *dev)
++{
++	if (!nf_flowtable_hw_offload(flowtable))
++		return;
++
++	mutex_lock(&flowtable_lock);
++
++	/* The gc skips flows with pending work, so finish that before running
++	 * it. Stop the delayed one, as it queues more.
++	 */
++	cancel_delayed_work_sync(&flowtable->gc_work);
++	nf_flow_table_iterate(flowtable, nf_flow_table_do_cleanup, dev);
++	nf_flow_table_offload_flush(flowtable);
++	nf_flow_table_gc_run(flowtable);
++	nf_flow_table_offload_flush(flowtable);
++
++	queue_delayed_work(system_power_efficient_wq, &flowtable->gc_work, HZ);
++
++	mutex_unlock(&flowtable_lock);
++}
++EXPORT_SYMBOL_GPL(nf_flow_table_unbind_cleanup);
++
+ void nf_flow_table_free(struct nf_flowtable *flow_table)
+ {
+ 	mutex_lock(&flowtable_lock);
+--- a/net/netfilter/nf_flow_table_inet.c
++++ b/net/netfilter/nf_flow_table_inet.c
+@@ -69,6 +69,7 @@ static struct nf_flowtable_type flowtabl
+ 	.family		= NFPROTO_INET,
+ 	.init		= nf_flow_table_init,
+ 	.setup		= nf_flow_table_offload_setup,
++	.cleanup	= nf_flow_table_unbind_cleanup,
+ 	.action		= nf_flow_rule_route_inet,
+ 	.free		= nf_flow_table_free,
+ 	.hook		= nf_flow_offload_inet_hook,
+@@ -79,6 +80,7 @@ static struct nf_flowtable_type flowtabl
+ 	.family		= NFPROTO_IPV4,
+ 	.init		= nf_flow_table_init,
+ 	.setup		= nf_flow_table_offload_setup,
++	.cleanup	= nf_flow_table_unbind_cleanup,
+ 	.action		= nf_flow_rule_route_ipv4,
+ 	.free		= nf_flow_table_free,
+ 	.hook		= nf_flow_offload_ip_hook,
+@@ -89,6 +91,7 @@ static struct nf_flowtable_type flowtabl
+ 	.family		= NFPROTO_IPV6,
+ 	.init		= nf_flow_table_init,
+ 	.setup		= nf_flow_table_offload_setup,
++	.cleanup	= nf_flow_table_unbind_cleanup,
+ 	.action		= nf_flow_rule_route_ipv6,
+ 	.free		= nf_flow_table_free,
+ 	.hook		= nf_flow_offload_ipv6_hook,
+--- a/net/netfilter/nf_tables_api.c
++++ b/net/netfilter/nf_tables_api.c
+@@ -8974,17 +8974,70 @@ static void nft_unregister_flowtable_ops
+ 				    FLOW_BLOCK_UNBIND);
+ }
+ 
++static void nft_flowtable_unregister_hook(struct net *net,
++					  struct nft_hook *hook)
++{
++	struct nf_hook_ops *ops;
++
++	list_for_each_entry(ops, &hook->ops_list, list)
++		nf_unregister_net_hook(net, ops);
++}
++
++static void nft_flowtable_unregister_hooks(struct net *net,
++					   struct list_head *hook_list)
++{
++	struct nft_hook *hook;
++
++	list_for_each_entry(hook, hook_list, list)
++		nft_flowtable_unregister_hook(net, hook);
++}
++
++static void nft_flowtable_unbind_hook(struct nft_flowtable *flowtable,
++				      struct nft_hook *hook)
++{
++	struct nf_hook_ops *ops;
++
++	list_for_each_entry(ops, &hook->ops_list, list)
++		flowtable->data.type->setup(&flowtable->data, ops->dev,
++					    FLOW_BLOCK_UNBIND);
++}
++
++static bool nft_flowtable_has_hw_flows(const struct nft_flowtable *flowtable)
++{
++	return (flowtable->data.flags & NF_FLOWTABLE_HW_OFFLOAD) &&
++	       flowtable->data.type->cleanup;
++}
++
++/* Remove the flows of a device (or all of them) from the hardware, which is not
++ * possible anymore once the driver is unbound. Packets must not be able to add
++ * new ones: call this a grace period after unregistering the hooks.
++ */
++static void nft_flowtable_cleanup(struct nft_flowtable *flowtable,
++				  struct net_device *dev)
++{
++	if (nft_flowtable_has_hw_flows(flowtable))
++		flowtable->data.type->cleanup(&flowtable->data, dev);
++}
++
+ static void __nft_unregister_flowtable_net_hooks(struct net *net,
+ 						 struct nft_flowtable *flowtable,
+ 						 struct list_head *hook_list,
+ 					         bool release_netdev)
+ {
+ 	struct nft_hook *hook, *next;
+-	struct nf_hook_ops *ops;
++
++	nft_flowtable_unregister_hooks(net, hook_list);
++
++	/* Without a release, this undoes the registration of a flowtable or
++	 * device that no rule could use yet.
++	 */
++	if (release_netdev && nft_flowtable_has_hw_flows(flowtable)) {
++		synchronize_net();
++		nft_flowtable_cleanup(flowtable, NULL);
++	}
+ 
+ 	list_for_each_entry_safe(hook, next, hook_list, list) {
+-		list_for_each_entry(ops, &hook->ops_list, list)
+-			nft_unregister_flowtable_ops(net, flowtable, ops);
++		nft_flowtable_unbind_hook(flowtable, hook);
+ 		if (release_netdev)
+ 			nft_netdev_hook_unlink_free_rcu(hook);
+ 	}
+@@ -9075,20 +9128,70 @@ static void nft_flowtable_unregister_tra
+ 						struct nft_flowtable *flowtable,
+ 						struct list_head *hook_list)
+ {
++	struct nft_trans_hook *trans_hook;
++
++	/* Rules must not find the device anymore either, they would offload its
++	 * flows again.
++	 */
++	list_for_each_entry(trans_hook, hook_list, list) {
++		nft_flowtable_unregister_hook(net, trans_hook->hook);
++		list_del_rcu(&trans_hook->hook->list);
++	}
++}
++
++static void nft_flowtable_unbind_trans_hook(struct nft_flowtable *flowtable,
++					    struct list_head *hook_list)
++{
+ 	struct nft_trans_hook *trans_hook, *next;
+ 	struct nf_hook_ops *ops;
+-	struct nft_hook *hook;
+ 
+-	list_for_each_entry_safe(trans_hook, next, hook_list, list) {
+-		hook = trans_hook->hook;
+-		list_for_each_entry(ops, &hook->ops_list, list)
+-			nft_unregister_flowtable_ops(net, flowtable, ops);
++	list_for_each_entry(trans_hook, hook_list, list) {
++		list_for_each_entry(ops, &trans_hook->hook->ops_list, list)
++			nft_flowtable_cleanup(flowtable, ops->dev);
++	}
+ 
+-		nft_netdev_hook_unlink_free_rcu(hook);
++	list_for_each_entry_safe(trans_hook, next, hook_list, list) {
++		nft_flowtable_unbind_hook(flowtable, trans_hook->hook);
++		nft_netdev_hook_free_rcu(trans_hook->hook);
+ 		nft_trans_hook_destroy(trans_hook);
+ 	}
+ }
+ 
++/* Unbind the drivers from removed flowtables and devices. Their hooks are
++ * unregistered already. This waits for packets that still use the old rules, so
++ * the new ones have to be complete, including the contents of their sets.
++ */
++static void nft_flowtable_commit_unbind(struct net *net)
++{
++	struct nftables_pernet *nft_net = nft_pernet(net);
++	struct nft_flowtable *flowtable;
++	struct nft_trans *trans;
++	struct nft_hook *hook;
++	bool synced = false;
++
++	list_for_each_entry(trans, &nft_net->commit_list, list) {
++		if (trans->msg_type != NFT_MSG_DELFLOWTABLE &&
++		    trans->msg_type != NFT_MSG_DESTROYFLOWTABLE)
++			continue;
++
++		flowtable = nft_trans_flowtable(trans);
++		if (!synced && nft_flowtable_has_hw_flows(flowtable)) {
++			synchronize_net();
++			synced = true;
++		}
++
++		if (nft_trans_flowtable_update(trans)) {
++			nft_flowtable_unbind_trans_hook(flowtable,
++							&nft_trans_flowtable_hooks(trans));
++			continue;
++		}
++
++		nft_flowtable_cleanup(flowtable, NULL);
++		list_for_each_entry(hook, &flowtable->hook_list, list)
++			nft_flowtable_unbind_hook(flowtable, hook);
++	}
++}
++
+ static int nft_flowtable_update(struct nft_ctx *ctx, const struct nlmsghdr *nlh,
+ 				struct nft_flowtable *flowtable,
+ 				struct netlink_ext_ack *extack)
+@@ -9770,10 +9873,17 @@ static int nft_flowtable_event(unsigned
+ 			if (!ops || (changename && match))
+ 				continue;
+ 
+-			/* flow_offload_netdev_event() cleans up entries for us. */
+-			nft_unregister_flowtable_ops(dev_net(dev),
+-						     flowtable, ops);
++			nf_unregister_net_hook(dev_net(dev), ops);
+ 			list_del_rcu(&ops->list);
++			/* flow_offload_netdev_event() only cleans up entries
++			 * of a device that goes down, and skips busy ones.
++			 */
++			if (nft_flowtable_has_hw_flows(flowtable)) {
++				synchronize_net();
++				nft_flowtable_cleanup(flowtable, dev);
++			}
++			flowtable->data.type->setup(&flowtable->data, dev,
++						    FLOW_BLOCK_UNBIND);
+ 			kfree_rcu(ops, rcu);
+ 			break;
+ 		case NETDEV_REGISTER:
+@@ -11161,8 +11271,7 @@ static int nf_tables_commit(struct net *
+ 							   NULL,
+ 							   NULL,
+ 							   trans->msg_type);
+-				nft_unregister_flowtable_net_hooks(net,
+-						nft_trans_flowtable(trans),
++				nft_flowtable_unregister_hooks(net,
+ 						&nft_trans_flowtable(trans)->hook_list);
+ 			}
+ 			break;
+@@ -11177,6 +11286,7 @@ static int nf_tables_commit(struct net *
+ 
+ 	nft_gc_seq_end(nft_net, gc_seq);
+ 	nft_net->validate_state = NFT_VALIDATE_SKIP;
++	nft_flowtable_commit_unbind(net);
+ 	nf_tables_commit_release(net);
+ 
+ 	return 0;
