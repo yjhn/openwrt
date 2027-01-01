@@ -1,0 +1,53 @@
+From: Andrius Pukšta <andrius.puksta@gmail.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: keep the DSCP of offloaded
+ flows
+
+The PPE of MT7621 has a field for the DSCP of the frames it sends, which
+was always 0. The field is not documented, but the vendor driver always
+sets it. If the PPE writes it to the header, offloaded flows lose their
+DSCP, and mac80211, which picks the WMM queue from it, their priority on
+Wi-Fi.
+
+Set it to the DSCP of the packet that binds the flow, like the vendor
+driver does.
+
+Signed-off-by: Andrius Pukšta <andrius.puksta@gmail.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -636,6 +636,19 @@ static int mtk_ppe_skb_dscp(struct sk_bu
+ 	}
+ }
+ 
++/* The DSCP for the frames that the PPE sends. The vendor driver always sets it */
++static void
++mtk_foe_entry_set_dscp(struct mtk_ppe *ppe, struct mtk_foe_entry *foe, int dscp)
++{
++	u32 *ib2 = mtk_foe_entry_ib2(ppe->eth, foe);
++
++	if (!IS_ENABLED(CONFIG_SOC_MT7621) || dscp < 0)
++		return;
++
++	*ib2 &= ~MTK_FOE_IB2_DSCP;
++	*ib2 |= FIELD_PREP(MTK_FOE_IB2_DSCP, dscp << 2);
++}
++
+ static bool
+ mtk_foe_entry_set_prio(struct mtk_ppe *ppe, struct mtk_flow_entry *base,
+ 		       struct mtk_foe_entry *foe, int dscp)
+@@ -1077,6 +1090,7 @@ mtk_foe_entry_commit_subflow(struct mtk_
+ 	hlist_add_head(&flow_info->l2_list, &entry->l2_flows);
+ 
+ 	entry->bound = true;
++	mtk_foe_entry_set_dscp(ppe, &flow_info->data, dscp);
+ 	mtk_ppe_set_cpu_fwd(ppe, flow_info, hash);
+ 	__mtk_foe_entry_commit(ppe, &flow_info->data, hash);
+ }
+@@ -1142,6 +1156,7 @@ void __mtk_ppe_check_skb(struct mtk_ppe
+ 		entry->rx_wcid = rx_wcid;
+ 		entry->hash = hash;
+ 		entry->bound = true;
++		mtk_foe_entry_set_dscp(ppe, &entry->data, dscp);
+ 		mtk_ppe_set_cpu_fwd(ppe, entry, hash);
+ 		__mtk_foe_entry_commit(ppe, &entry->data, hash);
+ 	}
