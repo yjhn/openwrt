@@ -1,0 +1,443 @@
+From: Andrius Pukšta <andrius.puksta@gmail.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: offload flows to wireless
+ devices on MT7621
+
+MT7621 has no WED, so the PPE cannot pass frames to a wireless device and
+the driver rejects such flows. Bind them to the CPU port instead: the PPE
+does the lookup, NAT and header rewrite, and the CPU only sends the frame
+to the wireless device, without passing it through the network stack.
+
+The PPE marks these frames with a CPU reason and the index of the entry.
+Keep what is needed to send them in a table with the same index: the
+ifindex of the device, so that no reference to the netdev is needed, the
+priority and the MTU. It outlives the flow, as the RX ring can hold frames
+of a flow that was just removed, for example by a firewall reload. Their
+headers are already rewritten, so the stack cannot take them.
+
+Do what the software flowtable does for each packet: apply the priority of
+the flow, and count it, as the PPE of MT7621 has no counters. A frame that
+exceeds the MTU of the route or the device cannot be handed to the stack
+anymore. Drop it and keep the flow in software from then on, which
+fragments the next ones or reports the MTU.
+
+When a flow gets bound, GRO can still hold its previous frames. Flush them
+before sending the first one directly, to keep the order. Frames that RPS
+moved to another CPU can still be overtaken.
+
+Only frames received by the ethernet MACs pass the PPE. The opposite
+direction of a flow, and flows between wireless devices, stay in the
+software flowtable.
+
+The entry of such an opposite direction never gets bound, so it has no
+valid timestamp. Do not report a last use for it.
+
+As with other offloaded flows, the frames skip the ingress hooks of the
+ethernet device (netdev rules, tc, packet capture), and the PPE does not
+check which port they came from.
+
+Signed-off-by: Andrius Pukšta <andrius.puksta@gmail.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2423,6 +2423,14 @@ out:
+ 	return act;
+ }
+ 
++/* The PPE has rewritten the frame for a device that only the CPU can reach */
++static bool mtk_rx_is_ppe_forward(const struct mtk_rx_dma_v2 *rxd)
++{
++	return IS_ENABLED(CONFIG_SOC_MT7621) &&
++	       FIELD_GET(MTK_RXD4_PPE_CPU_REASON, rxd->rxd4) ==
++	       MTK_PPE_CPU_REASON_HIT_BIND_FORCE_CPU;
++}
++
+ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 		       struct mtk_eth *eth)
+ {
+@@ -2481,6 +2489,13 @@ static int mtk_poll_rx(struct napi_struc
+ 			mac = RX_DMA_GET_SPORT(trxd.rxd4) - 1;
+ 		}
+ 
++		/* The source port of such a frame may not be that of a MAC. The
++		 * netdev is only used for statistics then.
++		 */
++		if (mtk_rx_is_ppe_forward(&trxd) &&
++		    (mac < 0 || mac >= MTK_MAX_DEVS || !eth->netdev[mac]))
++			mac = eth->netdev[0] ? 0 : 1;
++
+ 		if (unlikely(mac < 0 || mac >= MTK_MAX_DEVS ||
+ 			     !eth->netdev[mac]))
+ 			goto release_desc;
+@@ -2594,6 +2609,15 @@ static int mtk_poll_rx(struct napi_struc
+ 			rxdcsum = &trxd.rxd4;
+ 		}
+ 
++		if (mtk_rx_is_ppe_forward(&trxd)) {
++			if (!mtk_ppe_forward_skb(eth->ppe[ppe_idx], napi, skb,
++						 hash)) {
++				netdev->stats.rx_dropped++;
++				dev_kfree_skb_any(skb);
++			}
++			goto skip_rx;
++		}
++
+ 		if (*rxdcsum & eth->soc->rx.dma_l4_valid)
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 		else
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -14,6 +14,7 @@
+ #include <net/cfg80211.h>
+ #include <net/dst_metadata.h>
+ #include <net/dsa.h>
++#include <net/gro.h>
+ #include <net/ipv6.h>
+ 
+ #include "mtk_eth_soc.h"
+@@ -901,17 +902,19 @@ mtk_flow_entry_update_l2(struct mtk_ppe
+ void mtk_foe_entry_get_stats(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+ 			     int *idle)
+ {
++	spin_lock_bh(&ppe_lock);
++
+ 	entry->packets = entry->prev_packets;
+ 	entry->bytes = entry->prev_bytes;
+ 
+-	spin_lock_bh(&ppe_lock);
+-
+ 	if (entry->type == MTK_FLOW_TYPE_L2)
+ 		mtk_flow_entry_update_l2(ppe, entry);
+ 	else
+ 		mtk_flow_entry_update(ppe, entry, &entry->packets, &entry->bytes);
+ 
+-	*idle = __mtk_foe_entry_idle_time(ppe, entry->data.ib1);
++	/* Without ever being bound, there is no valid timestamp */
++	*idle = entry->bound ? __mtk_foe_entry_idle_time(ppe, entry->data.ib1) :
++			       -ENOENT;
+ 
+ 	spin_unlock_bh(&ppe_lock);
+ }
+@@ -1006,6 +1009,21 @@ int mtk_foe_entry_commit(struct mtk_ppe
+ }
+ 
+ static void
++mtk_ppe_set_cpu_fwd(struct mtk_ppe *ppe, struct mtk_flow_entry *entry, u16 hash)
++{
++	struct mtk_ppe_cpu_fwd *fwd;
++
++	if (!ppe->cpu_fwd)
++		return;
++
++	fwd = &ppe->cpu_fwd[hash];
++	fwd->ifindex = entry->cpu_ifindex;
++	fwd->priority = entry->cpu_priority;
++	fwd->mtu = entry->cpu_mtu;
++	fwd->flush_gro = true;
++}
++
++static void
+ mtk_foe_entry_commit_subflow(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+ 			     u16 hash, int dscp, int rx_wed_index, u16 rx_wcid)
+ {
+@@ -1024,6 +1042,9 @@ mtk_foe_entry_commit_subflow(struct mtk_
+ 	flow_info->hash = hash;
+ 	flow_info->wed_index = entry->wed_index;
+ 	flow_info->wcid = entry->wcid;
++	flow_info->cpu_ifindex = entry->cpu_ifindex;
++	flow_info->cpu_priority = entry->cpu_priority;
++	flow_info->l2_parent = entry;
+ 
+ 	/* all subflows of a bridge entry come from one station */
+ 	entry->rx_wed_index = rx_wed_index;
+@@ -1055,6 +1076,8 @@ mtk_foe_entry_commit_subflow(struct mtk_
+ 		       &ppe->foe_flow[hash / soc->hash_offset]);
+ 	hlist_add_head(&flow_info->l2_list, &entry->l2_flows);
+ 
++	entry->bound = true;
++	mtk_ppe_set_cpu_fwd(ppe, flow_info, hash);
+ 	__mtk_foe_entry_commit(ppe, &flow_info->data, hash);
+ }
+ 
+@@ -1107,6 +1130,9 @@ void __mtk_ppe_check_skb(struct mtk_ppe
+ 		}
+ 
+ 		found = true;
++		if (entry->cpu_oversize)
++			continue;
++
+ 		if (!mtk_foe_entry_set_prio(ppe, entry, &entry->data, dscp)) {
+ 			entry->hash = 0xffff;
+ 			continue;
+@@ -1115,6 +1141,8 @@ void __mtk_ppe_check_skb(struct mtk_ppe
+ 		entry->rx_wed_index = rx_wed_index;
+ 		entry->rx_wcid = rx_wcid;
+ 		entry->hash = hash;
++		entry->bound = true;
++		mtk_ppe_set_cpu_fwd(ppe, entry, hash);
+ 		__mtk_foe_entry_commit(ppe, &entry->data, hash);
+ 	}
+ 
+@@ -1177,6 +1205,89 @@ out:
+ 	spin_unlock_bh(&ppe_lock);
+ }
+ 
++/* Send out a frame of a flow bound to the CPU port. The PPE has already
++ * rewritten its headers, so it must not enter the network stack again.
++ * Consumes the skb, unless it returns false.
++ */
++bool mtk_ppe_forward_skb(struct mtk_ppe *ppe, struct napi_struct *napi,
++			 struct sk_buff *skb, u16 hash)
++{
++	unsigned int len = skb->len - ETH_HLEN;
++	struct mtk_flow_entry *cur, *entry = NULL;
++	struct mtk_ppe_cpu_fwd *fwd;
++	struct net_device *dev;
++	struct hlist_head *head;
++	bool flush_gro;
++
++	if (!ppe || !ppe->cpu_fwd || hash > MTK_PPE_HASH_MASK)
++		return false;
++
++	fwd = &ppe->cpu_fwd[hash];
++	head = &ppe->foe_flow[hash / ppe->eth->soc->hash_offset];
++
++	rcu_read_lock();
++	spin_lock_bh(&ppe_lock);
++
++	dev = dev_get_by_index_rcu(&init_net, fwd->ifindex);
++	if (!dev)
++		goto drop;
++
++	/* The flow may be gone already, or not be bound anymore */
++	hlist_for_each_entry(cur, head, list) {
++		if (cur->hash == hash) {
++			entry = cur;
++			break;
++		}
++	}
++
++	/* The MTU of the route can be lower than that of the device */
++	if (len > READ_ONCE(dev->mtu) || (fwd->mtu && len > fwd->mtu)) {
++		/* It is too late to fragment this frame or to report the MTU.
++		 * Leave the next ones to the stack. A bridge only drops them.
++		 */
++		if (entry && entry->type == MTK_FLOW_TYPE_L4) {
++			entry->cpu_oversize = true;
++			__mtk_foe_entry_unbind(ppe, entry);
++		}
++		goto drop;
++	}
++
++	skb->priority = fwd->priority;
++	flush_gro = fwd->flush_gro;
++	fwd->flush_gro = false;
++
++	/* There are no hardware counters, see mtk_foe_entry_get_stats() */
++	if (entry) {
++		if (entry->l2_parent)
++			entry = entry->l2_parent;
++		entry->prev_packets++;
++		entry->prev_bytes += len;
++	}
++
++	spin_unlock_bh(&ppe_lock);
++
++	/* Do not overtake the frames received before the flow was bound */
++	if (flush_gro)
++		gro_flush_normal(&napi->gro, false);
++
++	skb_reset_mac_header(skb);
++	skb_set_network_header(skb, ETH_HLEN);
++	skb_reset_mac_len(skb);
++	skb->protocol = eth_hdr(skb)->h_proto;
++	skb->ip_summed = CHECKSUM_NONE;
++	skb->dev = dev;
++	dev_queue_xmit(skb);
++	rcu_read_unlock();
++
++	return true;
++
++drop:
++	spin_unlock_bh(&ppe_lock);
++	rcu_read_unlock();
++
++	return false;
++}
++
+ /* Seconds since the hardware last hit a matching entry, negative when none */
+ int mtk_foe_entry_flow_idle(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+ 			    bool rx, const struct mtk_flow_match *match)
+@@ -1291,6 +1402,13 @@ struct mtk_ppe *mtk_ppe_init(struct mtk_
+ 	if (!ppe->foe_flow)
+ 		goto err_free_l2_flows;
+ 
++	if (IS_ENABLED(CONFIG_SOC_MT7621)) {
++		ppe->cpu_fwd = devm_kcalloc(dev, MTK_PPE_ENTRIES,
++					    sizeof(*ppe->cpu_fwd), GFP_KERNEL);
++		if (!ppe->cpu_fwd)
++			goto err_free_l2_flows;
++	}
++
+ 	if (accounting) {
+ 		mib = dmam_alloc_coherent(ppe->dev, MTK_PPE_ENTRIES * sizeof(*mib),
+ 					  &ppe->mib_phys, GFP_KERNEL);
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.h
+@@ -320,6 +320,13 @@ struct mtk_flow_entry {
+ 	u16 hash;
+ 	u16 wcid;
+ 	u16 rx_wcid;
++	bool bound; /* the hardware has handled this flow at some point */
++	/* flows sent out by the CPU */
++	int cpu_ifindex; /* output device, or 0 */
++	u32 cpu_priority;
++	u16 cpu_mtu; /* of the route, or 0 */
++	bool cpu_oversize; /* exceeded the MTU, keep it in software */
++	struct mtk_flow_entry *l2_parent; /* L2 subflows only */
+ 	struct mtk_foe_entry data;
+ 	struct rhash_head node;
+ 	unsigned long cookie;
+@@ -341,6 +348,18 @@ struct mtk_foe_accounting {
+ 	u64	packets;
+ };
+ 
++/* How to send the frames of an entry that is bound to the CPU port. This stays
++ * after the flow is gone, as the RX ring can still hold frames that the PPE has
++ * rewritten. A slot is only bound again when a later frame in the same ring
++ * asks for it, so these frames cannot end up in another flow.
++ */
++struct mtk_ppe_cpu_fwd {
++	int ifindex;	/* output device, or 0 */
++	u32 priority;
++	u16 mtu;	/* of the route, or 0 */
++	bool flush_gro;	/* GRO can hold older frames of the flow */
++};
++
+ struct mtk_ppe {
+ 	struct mtk_eth *eth;
+ 	struct device *dev;
+@@ -357,6 +376,7 @@ struct mtk_ppe {
+ 
+ 	u16 foe_check_time[MTK_PPE_ENTRIES];
+ 	struct hlist_head *foe_flow;
++	struct mtk_ppe_cpu_fwd *cpu_fwd;
+ 
+ 	struct rhashtable l2_flows;
+ 
+@@ -374,6 +394,8 @@ struct mtk_foe_accounting *mtk_ppe_mib_e
+ 
+ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash,
+ 			 int rx_wed_index, u16 rx_wcid);
++bool mtk_ppe_forward_skb(struct mtk_ppe *ppe, struct napi_struct *napi,
++			 struct sk_buff *skb, u16 hash);
+ 
+ static inline void
+ mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash,
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -233,11 +233,24 @@ mtk_flow_get_dsa_port(struct net_device
+ #endif
+ }
+ 
++/* Without WED, the PPE cannot reach a wireless device. On MT7621 it can still
++ * rewrite the headers and leave only the transmission to the CPU.
++ */
++static bool
++mtk_flow_is_wireless_dev(const struct net_device *dev)
++{
++#if IS_ENABLED(CONFIG_SOC_MT7621) && IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	return dev && dev->ieee80211_ptr;
++#else
++	return false;
++#endif
++}
++
+ static int
+ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+ 			   struct net_device *dev, const u8 *dest_mac,
+-			   int *wed_index, u16 *wcid, unsigned int num_tags,
+-			   u32 priority)
++			   int *wed_index, u16 *wcid, int *cpu_ifindex,
++			   unsigned int num_tags, u32 priority)
+ {
+ 	struct mtk_wdma_info info = {};
+ 	struct mtk_mac *mac;
+@@ -269,6 +282,16 @@ mtk_flow_set_output_device(struct mtk_et
+ 		goto out;
+ 	}
+ 
++	if (mtk_flow_is_wireless_dev(dev)) {
++		/* RX VLAN offload could strip a tag added by the PPE */
++		if (num_tags || !net_eq(dev_net(dev), &init_net))
++			return -EOPNOTSUPP;
++
++		*cpu_ifindex = dev->ifindex;
++		pse_port = PSE_ADMA_PORT;
++		goto out;
++	}
++
+ 	dsa_port = mtk_flow_get_dsa_port(&dev, &push_vid);
+ 
+ 	if (dev == eth->netdev[0])
+@@ -344,6 +367,8 @@ mtk_flow_offload_replace(struct mtk_eth
+ 	struct mtk_flow_entry *entry;
+ 	int offload_type = 0;
+ 	int wed_index = -1;
++	bool from_wireless = false;
++	int cpu_ifindex = 0;
+ 	u32 priority = 0;
+ 	u16 addr_type = 0;
+ 	u16 wcid = 0;
+@@ -357,8 +382,14 @@ mtk_flow_offload_replace(struct mtk_eth
+ 
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+ 		struct flow_match_meta match;
++		struct net_device *in_dev;
+ 
+ 		flow_rule_match_meta(rule, &match);
++		rcu_read_lock();
++		in_dev = dev_get_by_index_rcu(&init_net, match.key->ingress_ifindex);
++		from_wireless = mtk_flow_is_wireless_dev(in_dev);
++		rcu_read_unlock();
++
+ 		if (mtk_is_netsys_v2_or_greater(eth)) {
+ 			idev = __dev_get_by_index(&init_net, match.key->ingress_ifindex);
+ 			/*
+@@ -558,12 +589,16 @@ mtk_flow_offload_replace(struct mtk_eth
+ 	}
+ 
+ 	err = mtk_flow_set_output_device(eth, &foe, odev, data.eth.h_dest,
+-					 &wed_index, &wcid,
++					 &wed_index, &wcid, &cpu_ifindex,
+ 					 data.vlan.num + data.pppoe.num,
+ 					 priority);
+ 	if (err)
+ 		return err;
+ 
++	/* Frames received from a wireless device do not pass the PPE */
++	if (cpu_ifindex && from_wireless)
++		return -EOPNOTSUPP;
++
+ 	if (wed_index >= 0 && (err = mtk_wed_flow_add(wed_index)) < 0)
+ 		return err;
+ 
+@@ -586,6 +621,9 @@ mtk_flow_offload_replace(struct mtk_eth
+ 	entry->rx_wed_index = -1;
+ 	entry->ppe_index = ppe_index;
+ 	entry->wcid = wcid;
++	entry->cpu_ifindex = cpu_ifindex;
++	entry->cpu_priority = priority;
++	entry->cpu_mtu = f->mtu;
+ 
+ 	err = mtk_foe_entry_commit(eth->ppe[entry->ppe_index], entry);
+ 	if (err < 0)
+@@ -644,7 +682,8 @@ mtk_flow_offload_stats(struct mtk_eth *e
+ 	mtk_foe_entry_get_stats(eth->ppe[entry->ppe_index], entry, &idle);
+ 	f->stats.pkts += entry->packets - packets;
+ 	f->stats.bytes += entry->bytes - bytes;
+-	f->stats.lastused = jiffies - idle * HZ;
++	if (idle >= 0)
++		f->stats.lastused = jiffies - idle * HZ;
+ 
+ 	return 0;
+ }
