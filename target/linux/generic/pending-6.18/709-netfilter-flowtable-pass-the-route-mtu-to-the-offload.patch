@@ -1,0 +1,34 @@
+From: Andrius Pukšta <andrius.puksta@gmail.com>
+Subject: [PATCH] netfilter: flowtable: pass the route MTU to the offload
+
+The software fast path leaves packets that exceed the MTU of the route to
+the stack, which fragments them or reports the MTU to the sender. Drivers
+do not know this MTU, which can be lower than that of the output device,
+for example with a bridge or a route that has a lower MTU.
+
+Pass it along with the flow, so that a driver that sees the packets of an
+offloaded flow can do the same. Use a field instead of a flow action, as
+drivers reject flows with actions that they do not know.
+
+Signed-off-by: Andrius Pukšta <andrius.puksta@gmail.com>
+---
+--- a/include/net/flow_offload.h
++++ b/include/net/flow_offload.h
+@@ -699,6 +699,7 @@ struct flow_cls_offload {
+ 	struct flow_rule *rule;
+ 	struct flow_stats stats;
+ 	u32 classid;
++	u16 mtu; /* of the route of a flowtable flow, otherwise 0 */
+ };
+ 
+ enum offload_act_command  {
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -910,6 +910,7 @@ static void nf_flow_offload_init(struct
+ 	cls_flow->common.extack = extack;
+ 	cls_flow->command = cmd;
+ 	cls_flow->cookie = (unsigned long)tuple;
++	cls_flow->mtu = tuple->mtu;
+ }
+ 
+ static int nf_flow_offload_tuple(struct nf_flowtable *flowtable,
