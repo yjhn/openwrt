@@ -1,0 +1,36 @@
+From: Andrius Pukšta <andrius.puksta@gmail.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: count packets of aged out
+ flows once
+
+When the hardware has aged out a flow, mtk_flow_entry_update() adds the
+last counters of its table entry to those saved in the flow. It does this
+each time the counters are read, so the traffic since the flow was bound
+is counted again and again until the flow is removed.
+
+Forget the table entry of the flow after the first time. It gets another
+one when it is bound again.
+
+Removing the flow does not find the table entry after that. The one of a
+closed connection would stay until it ages out, so invalidate it right
+away.
+
+Signed-off-by: Andrius Pukšta <andrius.puksta@gmail.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -842,6 +842,15 @@ mtk_flow_entry_update(struct mtk_ppe *pp
+ 			entry->prev_bytes += acct->bytes;
+ 		}
+ 
++		/* A closed connection leaves its entry behind, and removing the
++		 * flow does not find it anymore
++		 */
++		if (mtk_flow_entry_match(ppe->eth, entry, &foe, len) &&
++		    FIELD_GET(MTK_FOE_IB1_STATE, foe.ib1) == MTK_FOE_STATE_FIN)
++			__mtk_foe_entry_unbind(ppe, entry);
++
++		/* do not add them again the next time */
++		entry->hash = 0xffff;
+ 		goto out;
+ 	}
+ 
