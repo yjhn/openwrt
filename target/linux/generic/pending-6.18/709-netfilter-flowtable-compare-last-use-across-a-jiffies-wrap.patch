@@ -1,0 +1,45 @@
+From: Andrius Pukšta <andrius.puksta@gmail.com>
+Subject: [PATCH] netfilter: flowtable: compare last use across a jiffies
+ wrap
+
+When a flow is offloaded in both directions, the later of their last uses
+sets its timeout. They are compared as 64 bit values, so after jiffies
+wrapped, which happens five minutes after boot, the older one can win. The
+flow then ends while it is in use, and has to be offloaded again.
+
+Compare them in a way that survives a wrap. Skip a direction without a
+last use, as it has no meaning then.
+
+Signed-off-by: Andrius Pukšta <andrius.puksta@gmail.com>
+---
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1025,16 +1025,24 @@ static void flow_offload_tuple_stats(str
+ static void flow_offload_work_stats(struct flow_offload_work *offload)
+ {
+ 	struct flow_stats stats[FLOW_OFFLOAD_DIR_MAX] = {};
+-	u64 lastused;
++	struct flow_offload *flow = offload->flow;
++	u32 timeout;
++	int i;
+ 
+ 	flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_ORIGINAL, &stats[0]);
+ 	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
+ 		flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_REPLY,
+ 					 &stats[1]);
+ 
+-	lastused = max_t(u64, stats[0].lastused, stats[1].lastused);
+-	offload->flow->timeout = max_t(u64, offload->flow->timeout,
+-				       lastused + flow_offload_get_timeout(offload->flow));
++	for (i = 0; i < FLOW_OFFLOAD_DIR_MAX; i++) {
++		if (!stats[i].lastused)
++			continue;
++
++		/* jiffies can have wrapped between the two */
++		timeout = (u32)stats[i].lastused + flow_offload_get_timeout(flow);
++		if ((s32)(timeout - flow->timeout) > 0)
++			flow->timeout = timeout;
++	}
+ 
+ 	if (offload->flowtable->flags & NF_FLOWTABLE_COUNTER) {
+ 		if (stats[0].pkts)
